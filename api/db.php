@@ -68,8 +68,12 @@ function db_driver(): string {
 function db(): PDO {
   static $pdo = null;
   if ($pdo) return $pdo;
+  $url = (string) env('DATABASE_URL', '');
   $host = env('DB_HOST');
-  if ($host) {
+  if (preg_match('#^postgres(ql)?://#i', $url)) {
+    $pdo = db_connect_pgsql($url);
+    $GLOBALS['__fudgio_driver'] = 'pgsql';
+  } elseif ($host) {
     $port = env('DB_PORT', '3306');
     $name = env('DB_NAME', 'fudgio');
     $user = env('DB_USER', 'root');
@@ -102,18 +106,102 @@ function db(): PDO {
       $dir = $dir ?: sys_get_temp_dir();
       $sqlitePath = $dir . '/fudgio.sqlite';
     }
-    $pdo = new PDO('sqlite:' . $sqlitePath);
+    $pdo = new PDO('sqlite:' . $sqlitePath, null, null, [PDO::ATTR_TIMEOUT => 10]);
     $GLOBALS['__fudgio_sqlite'] = $sqlitePath;
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+    // Under load many requests write at once (visits, orders). Wait up to 10s
+    // for the lock rather than failing with "database is locked", and with the
+    // WAL journal (set in db_init) NORMAL sync is safe and much faster.
+    $pdo->exec('PRAGMA busy_timeout = 10000');
+    $pdo->exec('PRAGMA synchronous = NORMAL');
     $GLOBALS['__fudgio_driver'] = 'sqlite';
   }
   db_init($pdo, $GLOBALS['__fudgio_driver']);
   return $pdo;
 }
 
-/* ---------------- schema + seed ---------------- */
+/**
+ * PostgreSQL — e.g. Supabase. DATABASE_URL is the "URI" connection string from
+ * Supabase (Connect → Transaction pooler), with your database password in it.
+ * The pooler address is the one to use: shared hosting usually has no IPv6,
+ * which Supabase's direct address needs. Prepared statements are emulated so
+ * the pooler's transaction mode, which cannot keep them, works too.
+ */
+function db_connect_pgsql(string $url): PDO {
+  $u = parse_url($url);
+  if (!$u || empty($u['host'])) throw new RuntimeException('DATABASE_URL is not a valid postgresql:// address.');
+  parse_str($u['query'] ?? '', $q);
+  $name = ltrim($u['path'] ?? '', '/') ?: 'postgres';
+  $dsn = 'pgsql:host=' . $u['host'] . ';port=' . ($u['port'] ?? 5432) . ';dbname=' . $name
+       . ';sslmode=' . preg_replace('/[^a-z-]/', '', $q['sslmode'] ?? 'require');
+  return new PDO($dsn, rawurldecode($u['user'] ?? 'postgres'), rawurldecode($u['pass'] ?? ''), [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_TIMEOUT            => 10,
+    PDO::ATTR_EMULATE_PREPARES   => true,
+  ]);
+}
+
+/* ---------------- schema + seed ----------------
+   Creating tables, migrating and adding indexes used to run on every request.
+   Under a traffic spike that is a dozen statements, including a write, before
+   any real work. Now it runs once per DB_VERSION: a single cheap read tells
+   every later request the database is already set up. Bump DB_VERSION whenever
+   db_setup() changes what it creates. */
+const DB_VERSION = 2;
+
 function db_init(PDO $pdo, string $driver): void {
+  if (db_version($pdo) >= DB_VERSION) return;
+  // Many requests can arrive together right after a deploy. Only one sets the
+  // database up; the rest wait for it briefly, then carry on either way, since
+  // every step below is safe to repeat.
+  if ($driver === 'sqlite') {
+    try { $pdo->exec('PRAGMA journal_mode=WAL'); } catch (Throwable $e) {}
+    try { $pdo->exec('BEGIN IMMEDIATE'); } catch (Throwable $e) { return; }
+    try {
+      if (db_version($pdo) < DB_VERSION) db_setup($pdo, $driver);
+      $pdo->exec('COMMIT');
+    } catch (Throwable $e) {
+      try { $pdo->exec('ROLLBACK'); } catch (Throwable $e2) {}
+      error_log('Fudgio: database setup failed: ' . $e->getMessage());
+    }
+    return;
+  }
+  if ($driver === 'pgsql') {
+    try {
+      $pdo->beginTransaction();
+      $pdo->query('SELECT pg_advisory_xact_lock(727001)')->fetchAll();   // released at commit
+      if (db_version($pdo, $driver) < DB_VERSION) db_setup($pdo, $driver);
+      $pdo->commit();
+    } catch (Throwable $e) {
+      try { if ($pdo->inTransaction()) $pdo->rollBack(); } catch (Throwable $e2) {}
+      error_log('Fudgio: database setup failed: ' . $e->getMessage());
+    }
+    return;
+  }
+  $got = false;
+  try { $got = (int) $pdo->query("SELECT GET_LOCK('fudgio_db_setup', 25)")->fetchColumn() === 1; } catch (Throwable $e) {}
+  try {
+    if (db_version($pdo) < DB_VERSION) db_setup($pdo, $driver);
+  } catch (Throwable $e) {
+    error_log('Fudgio: database setup failed: ' . $e->getMessage());
+  } finally {
+    if ($got) try { $pdo->query("SELECT RELEASE_LOCK('fudgio_db_setup')")->fetchAll(); } catch (Throwable $e) {}
+  }
+}
+function db_version(PDO $pdo, string $driver = ''): int {
+  $driver = $driver ?: ($GLOBALS['__fudgio_driver'] ?? '');
+  try {
+    // In a PostgreSQL transaction a failed query poisons the rest, so check first.
+    if ($driver === 'pgsql' && !$pdo->query("SELECT to_regclass('counters') IS NOT NULL")->fetchColumn()) return 0;
+    $st = $pdo->query("SELECT value FROM counters WHERE name='dbVersion'");
+    $v = $st->fetchColumn(); $st->closeCursor();
+    return (int) $v;
+  } catch (Throwable $e) { return 0; }
+}
+
+function db_setup(PDO $pdo, string $driver): void {
   $bigimg = $driver === 'mysql' ? 'LONGTEXT' : 'TEXT';
   $pdo->exec("CREATE TABLE IF NOT EXISTS products (
     id VARCHAR(40) PRIMARY KEY, slug VARCHAR(120), name VARCHAR(160), tagline VARCHAR(255),
@@ -139,8 +227,13 @@ function db_init(PDO $pdo, string $driver): void {
   $pdo->exec("CREATE TABLE IF NOT EXISTS captcha (
     id VARCHAR(40) PRIMARY KEY, answer_hash VARCHAR(80), expires_at BIGINT,
     attempts INT DEFAULT 0, used INT DEFAULT 0, created_at BIGINT)");
+  $pdo->exec("CREATE TABLE IF NOT EXISTS phone_otp (
+    phone VARCHAR(24) PRIMARY KEY, code_hash VARCHAR(255), expires_at BIGINT,
+    attempts INT DEFAULT 0, sends INT DEFAULT 0, last_sent BIGINT,
+    verified_at BIGINT, created_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS rate_hits (
     id VARCHAR(40) PRIMARY KEY, bucket VARCHAR(80), ip VARCHAR(64), created_at BIGINT)");
+  $pdo->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS counters (name VARCHAR(40) PRIMARY KEY, value BIGINT)");
   // Admin staff accounts and their sign-ins (see "admin accounts" below).
   $pdo->exec("CREATE TABLE IF NOT EXISTS admin_users (
@@ -148,14 +241,89 @@ function db_init(PDO $pdo, string $driver): void {
     active INT DEFAULT 1, created_at BIGINT, last_login_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS admin_sessions (
     id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(40), fp VARCHAR(64), created_at BIGINT, expires_at BIGINT)");
-  $pdo->exec("INSERT " . ($driver === 'mysql' ? 'IGNORE ' : 'OR IGNORE ') .
-             "INTO counters (name, value) VALUES ('orderSeq', 1000)");
+  $pdo->exec(['mysql' => "INSERT IGNORE INTO counters (name, value) VALUES ('orderSeq', 1000)",
+              'pgsql' => "INSERT INTO counters (name, value) VALUES ('orderSeq', 1000) ON CONFLICT (name) DO NOTHING",
+             ][$driver] ?? "INSERT OR IGNORE INTO counters (name, value) VALUES ('orderSeq', 1000)");
+
+  // Columns added since the first version.
+  db_add_column($pdo, 'orders', 'client_key', 'VARCHAR(64)', $driver);   // makes a retried checkout safe
+  db_add_column($pdo, 'products', 'image_ver', 'VARCHAR(16)', $driver);   // cache-busts a product photo URL
+
+  // Every lookup the shop makes under load has an index, so none of them
+  // reads a whole table that grows with traffic.
+  db_index($pdo, 'idx_rate_bucket', 'rate_hits', 'bucket, created_at', false, $driver);
+  db_index($pdo, 'idx_rate_time', 'rate_hits', 'created_at', false, $driver);
+  db_index($pdo, 'idx_visits_time', 'visits', 'created_at', false, $driver);
+  db_index($pdo, 'idx_visits_ip', 'visits', 'ip, created_at', false, $driver);
+  db_index($pdo, 'idx_visits_visitor', 'visits', 'visitor', false, $driver);
+  db_index($pdo, 'idx_orders_time', 'orders', 'created_at', false, $driver);
+  db_index($pdo, 'idx_orders_user', 'orders', 'user_id', false, $driver);
+  db_index($pdo, 'uq_orders_client_key', 'orders', 'client_key', true, $driver);
+  db_index($pdo, 'idx_users_phone', 'users', 'phone', false, $driver);
+  db_index($pdo, 'idx_users_email', 'users', 'email', false, $driver);
+  db_index($pdo, 'idx_captcha_expiry', 'captcha', 'expires_at', false, $driver);
+  db_index($pdo, 'idx_admin_sessions_user', 'admin_sessions', 'user_id', false, $driver);
 
   $count = (int) $pdo->query("SELECT COUNT(*) AS c FROM products")->fetch()['c'];
   if ($count === 0) db_seed($pdo);
 
-  db_undo_bandanas($pdo);
+  db_undo_bandanas($pdo, $driver);
   db_migrate($pdo);
+
+  // Photos stored before image_ver existed get one now.
+  $up = $pdo->prepare("UPDATE products SET image_ver=? WHERE id=?");
+  foreach ($pdo->query("SELECT id, image_url FROM products WHERE image_ver IS NULL AND image_url IS NOT NULL")->fetchAll() as $r)
+    $up->execute([image_version($r['image_url']), $r['id']]);
+
+  db_upsert('counters', 'name', 'value', 'dbVersion', DB_VERSION, $pdo, $driver);
+}
+/** Whether a table has a column, asked without a failing query (which would abort a PostgreSQL transaction). */
+function db_has_column(PDO $pdo, string $table, string $col, string $driver): bool {
+  if ($driver === 'sqlite') {
+    foreach ($pdo->query("PRAGMA table_info($table)")->fetchAll() as $c) if ($c['name'] === $col) return true;
+    return false;
+  }
+  $schema = $driver === 'mysql' ? 'DATABASE()' : 'current_schema()';
+  $st = $pdo->prepare("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = $schema AND table_name = ? AND column_name = ?");
+  $st->execute([$table, $col]);
+  return (int) $st->fetchColumn() > 0;
+}
+function db_add_column(PDO $pdo, string $table, string $col, string $type, string $driver = ''): void {
+  $driver = $driver ?: db_driver();
+  if (!db_has_column($pdo, $table, $col, $driver)) $pdo->exec("ALTER TABLE $table ADD COLUMN $col $type");
+}
+function db_index(PDO $pdo, string $name, string $table, string $cols, bool $unique = false, string $driver = ''): void {
+  $kind = 'CREATE ' . ($unique ? 'UNIQUE ' : '') . 'INDEX ';
+  // MySQL has no CREATE INDEX IF NOT EXISTS; an index that is already there just fails.
+  if (($driver ?: ($GLOBALS['__fudgio_driver'] ?? '')) === 'mysql') { try { $pdo->exec("$kind$name ON $table ($cols)"); } catch (Throwable $e) {} return; }
+  $pdo->exec("{$kind}IF NOT EXISTS $name ON $table ($cols)");
+}
+/** Insert a key/value row, or update it if the key is already there — in each database's own words. */
+function db_upsert(string $table, string $keyCol, string $valCol, $key, $val, ?PDO $pdo = null, string $driver = ''): void {
+  $pdo = $pdo ?: db(); $driver = $driver ?: db_driver();
+  if ($driver === 'mysql') $pdo->prepare("INSERT INTO $table ($keyCol, $valCol) VALUES (?, ?) ON DUPLICATE KEY UPDATE $valCol = ?")->execute([$key, $val, $val]);
+  elseif ($driver === 'pgsql') $pdo->prepare("INSERT INTO $table ($keyCol, $valCol) VALUES (?, ?) ON CONFLICT ($keyCol) DO UPDATE SET $valCol = EXCLUDED.$valCol")->execute([$key, $val]);
+  else $pdo->prepare("INSERT OR REPLACE INTO $table ($keyCol, $valCol) VALUES (?, ?)")->execute([$key, $val]);
+}
+/** A short fingerprint of a stored photo, used to version its URL. */
+function image_version($img): ?string { return is_string($img) && $img !== '' ? substr(sha1($img), 0, 12) : null; }
+
+/**
+ * Runs $fn as one transaction: all of it is saved, or none of it. SQLite takes
+ * the write lock up front (BEGIN IMMEDIATE) so two orders queue for it rather
+ * than both reading first and then one failing with "database is locked".
+ */
+function db_tx(callable $fn) {
+  $pdo = db(); $sqlite = db_driver() === 'sqlite';
+  if ($sqlite) $pdo->exec('BEGIN IMMEDIATE'); else $pdo->beginTransaction();
+  try {
+    $r = $fn();
+    if ($sqlite) $pdo->exec('COMMIT'); else $pdo->commit();
+    return $r;
+  } catch (Throwable $e) {
+    try { if ($sqlite) $pdo->exec('ROLLBACK'); else $pdo->rollBack(); } catch (Throwable $e2) {}
+    throw $e;
+  }
 }
 
 /**
@@ -165,10 +333,10 @@ function db_init(PDO $pdo, string $driver): void {
  * it ran, so whatever the admin changes afterwards stays as they left it.
  * Nothing is deleted. The bandana rows stay, hidden, and orders are untouched.
  */
-function db_undo_bandanas(PDO $pdo): void {
+function db_undo_bandanas(PDO $pdo, string $driver = ''): void {
   try {
     // Only a database the bandana version ran on has print colours.
-    try { $pdo->query("SELECT color FROM products LIMIT 1"); } catch (Throwable $e) { return; }
+    if (!db_has_column($pdo, 'products', 'color', $driver ?: db_driver())) return;
     if ($pdo->query("SELECT value FROM counters WHERE name='bandanasUndone'")->fetch()) return;
 
     $pdo->exec("UPDATE products SET active=0, featured=0 WHERE color IS NOT NULL AND color<>''");
@@ -344,11 +512,13 @@ function product_update(string $id, array $patch): ?array {
   if (!$cur) return null;
   $m = array_merge($cur, $patch);
   $st = db()->prepare("UPDATE products SET slug=?, name=?, tagline=?, description=?, price=?, gradient=?, emoji=?,
-    image_url=?, flavors=?, sizes=?, allergens=?, contains_nuts=?, stock=?, sold=?, featured=?, active=?, sort_order=? WHERE id=?");
+    image_url=?, image_ver=?, flavors=?, sizes=?, allergens=?, contains_nuts=?, stock=?, sold=?, featured=?, active=?, sort_order=? WHERE id=?");
   $st->execute([$m['slug'],$m['name'],$m['tagline'],$m['description'],(int)$m['price'],$m['gradient'],$m['emoji'],
-    $m['imageUrl'] ?? null, json_encode($m['flavors']), json_encode($m['sizes']), json_encode($m['allergens']),
+    $m['imageUrl'] ?? null, image_version($m['imageUrl'] ?? null), json_encode($m['flavors']), json_encode($m['sizes']), json_encode($m['allergens']),
     !empty($m['containsNuts'])?1:0, (int)$m['stock'], (int)$m['sold'], !empty($m['featured'])?1:0,
     !empty($m['active'])?1:0, (int)($m['sort'] ?? 0), $id]);
+  db_migrate(db());        // sizes follow the shop's rules after any edit
+  resp_cache_clear();
   return product_get($id, true);
 }
 function product_create(array $d): array {
@@ -356,14 +526,16 @@ function product_create(array $d): array {
   $slug = $d['slug'] ?? strtolower(preg_replace('/[^a-z0-9]+/i', '-', trim($d['name'] ?? 'brownie')));
   $slug = trim($slug, '-') ?: 'brownie';
   $st = db()->prepare("INSERT INTO products
-    (id, slug, name, tagline, description, price, gradient, emoji, image_url,
+    (id, slug, name, tagline, description, price, gradient, emoji, image_url, image_ver,
      flavors, sizes, allergens, contains_nuts, stock, sold, featured, active, sort_order, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
   $st->execute([$id, $slug, $d['name'] ?? 'New Brownie', $d['tagline'] ?? '', $d['description'] ?? '',
     (int)($d['price'] ?? 0), $d['gradient'] ?? 'linear-gradient(135deg,#5b3a29,#2b1a12)', $d['emoji'] ?? '🍫',
-    $d['imageUrl'] ?? null, json_encode($d['flavors'] ?? []), json_encode($d['sizes'] ?? []),
+    $d['imageUrl'] ?? null, image_version($d['imageUrl'] ?? null), json_encode($d['flavors'] ?? []), json_encode($d['sizes'] ?? []),
     json_encode($d['allergens'] ?? []), !empty($d['containsNuts'])?1:0, (int)($d['stock'] ?? 0), 0,
     !empty($d['featured'])?1:0, isset($d['active']) ? ((int)!!$d['active']) : 1, (int)($d['sort'] ?? 0), now_ms()]);
+  db_migrate(db());
+  resp_cache_clear();
   return product_get($id, true);
 }
 
@@ -378,14 +550,93 @@ function product_create(array $d): array {
 function product_delete(string $id): bool {
   $st = db()->prepare("DELETE FROM products WHERE id=?");
   $st->execute([$id]);
+  resp_cache_clear();
   return $st->rowCount() > 0;
 }
+/**
+ * Puts stock back (a cancelled or deleted order) in one statement, so it can
+ * never overwrite a sale that happened at the same moment.
+ */
+function product_restock(string $id, int $qty): void {
+  db()->prepare("UPDATE products SET stock = stock + ?, sold = CASE WHEN sold > ? THEN sold - ? ELSE 0 END WHERE id = ?")
+    ->execute([$qty, $qty, $qty, $id]);
+  resp_cache_clear();
+}
 
+/**
+ * The catalogue as the storefront sees it: active products only, and a photo
+ * as a URL the browser can cache instead of a data URI inside every response.
+ * The photos themselves are not even read here.
+ */
+function products_public(): array {
+  $rows = db()->query("SELECT id, slug, name, tagline, description, price, gradient, emoji, flavors, sizes,
+      allergens, contains_nuts, stock, sold, featured, active, sort_order, created_at, image_ver,
+      CASE WHEN image_url LIKE 'data:%' THEN NULL ELSE image_url END AS image_url,
+      CASE WHEN image_url LIKE 'data:%' THEN 1 ELSE 0 END AS has_photo
+    FROM products WHERE active=1 ORDER BY featured DESC, sort_order ASC")->fetchAll();
+  return array_map('product_public_row', $rows);
+}
+function product_public_row(array $r): array {
+  $p = map_product($r + ['image_url' => null]);
+  if (!empty($r['has_photo'])) $p['imageUrl'] = product_photo_url($p['id'], $r['image_ver'] ?? null);
+  return $p;
+}
+function product_photo_url(string $id, ?string $ver): string {
+  return '/api/products/' . rawurlencode($id) . '/image' . ($ver ? '?v=' . $ver : '');
+}
+/** One product for the storefront, shaped like products_public(). */
+function product_public(array $p): array {
+  if (is_string($p['imageUrl'] ?? null) && str_starts_with($p['imageUrl'], 'data:'))
+    $p['imageUrl'] = product_photo_url($p['id'], image_version($p['imageUrl']));
+  return $p;
+}
+/** [mime, bytes] of a product's stored photo, or null. */
+function product_photo(string $id): ?array {
+  $st = db()->prepare("SELECT image_url FROM products WHERE id=? LIMIT 1");
+  $st->execute([$id]);
+  $img = $st->fetchColumn();
+  if (!is_string($img) || !preg_match('#^data:(image/(?:png|jpe?g|webp|gif));base64,(.*)$#s', $img, $m)) return null;
+  $bytes = base64_decode(preg_replace('/\s+/', '', $m[2]), true);
+  return $bytes === false ? null : [$m[1] === 'image/jpg' ? 'image/jpeg' : $m[1], $bytes];
+}
+
+/* ---------------- short response cache ----------------
+   Every storefront page asks for the products and the store settings. Under a
+   spike that is thousands of identical answers a minute, so each is kept in a
+   file for a few seconds and served without touching the database. Anything
+   that changes what it would say clears it. */
+function resp_cache_dir(): string {
+  static $dir = null;
+  if ($dir !== null) return $dir;
+  $d = env('CACHE_DIR') ?: sys_get_temp_dir() . '/fudgio-cache-' . substr(sha1(__DIR__), 0, 10);
+  if (!is_dir($d)) @mkdir($d, 0700, true);
+  return $dir = (is_dir($d) && is_writable($d)) ? $d : '';
+}
+function resp_cache_get(string $key, int $ttl): ?string {
+  $d = resp_cache_dir(); if ($d === '') return null;
+  $t = @filemtime("$d/$key.json");
+  if ($t === false || time() - $t >= $ttl) return null;
+  $body = @file_get_contents("$d/$key.json");
+  return ($body === false || $body === '') ? null : $body;
+}
+function resp_cache_put(string $key, string $body): void {
+  $d = resp_cache_dir(); if ($d === '') return;
+  // Write then rename, so a reader never sees a half-written file.
+  $tmp = "$d/$key." . getmypid() . '.tmp';
+  if (@file_put_contents($tmp, $body) !== false) @rename($tmp, "$d/$key.json");
+}
+function resp_cache_clear(): void {
+  $d = resp_cache_dir(); if ($d === '') return;
+  foreach ((array) @glob("$d/*.json") as $f) @unlink($f);
+}
+
+/** The next order number. Call inside db_tx(), which makes the bump-and-read atomic. */
 function next_order_id(): string {
   db()->exec("UPDATE counters SET value = value + 1 WHERE name='orderSeq'");
   $v = db()->query("SELECT value FROM counters WHERE name='orderSeq'")->fetch()['value'];
   return 'FUD-' . $v;
 }
+class SoldOut extends RuntimeException {}
 // Strip markup and control characters from anything a customer types, and cap
 // its length. Output is still escaped when rendered — this is defence in depth.
 function clean_text($s, int $max = 200): string {
@@ -395,7 +646,25 @@ function clean_text($s, int $max = 200): string {
   return trim(mb_substr($s, 0, $max));
 }
 
-function order_create(array $items, array $customer, ?string $userId): array {
+/** The order a checkout attempt already created, if this key was used before. */
+function order_by_client_key(string $key): ?array {
+  if (!preg_match('/^[A-Za-z0-9_-]{16,64}$/', $key)) return null;
+  $st = db()->prepare("SELECT * FROM orders WHERE client_key=? LIMIT 1");
+  $st->execute([$key]);
+  $r = $st->fetch();
+  return $r ? map_order($r) : null;
+}
+
+/**
+ * $clientKey is a random id the checkout page keeps until an order succeeds.
+ * If the shopper's connection drops after the order was saved and they press
+ * the button again, the same key returns the same order (with 'repeat' set)
+ * instead of a second order or a confusing "try again later".
+ */
+function order_create(array $items, array $customer, ?string $userId, string $clientKey = ''): array {
+  if ($clientKey !== '' && ($prev = order_by_client_key($clientKey))) return ['order' => $prev, 'repeat' => true];
+  if (!preg_match('/^[A-Za-z0-9_-]{16,64}$/', $clientKey)) $clientKey = '';
+
   foreach (['name'=>80,'phone'=>30,'email'=>191,'address'=>300,'city'=>60,'notes'=>300] as $f=>$max)
     if (isset($customer[$f])) $customer[$f] = clean_text($customer[$f], $max);
 
@@ -426,14 +695,16 @@ function order_create(array $items, array $customer, ?string $userId): array {
   try {
     $st = db()->prepare("SELECT COUNT(*) c FROM orders WHERE created_at > ? AND LOWER(customer) LIKE ?");
     $st->execute([$now - $hour, '%"email":"' . str_replace('%','\\%',$email) . '"%']);
-    if ((int)$st->fetch()['c'] > 0) return ['error' => 'We could not place this order right now. Please try again later.'];
+    $seen = (int)$st->fetch()['c']; $st->closeCursor();   // an open read would block the write below
+    if ($seen > 0) return ['error' => 'We could not place this order right now. Please try again later.'];
   } catch (Throwable $e) {}
 
   // One order per phone number per hour (stops trivially swapping the email).
   try {
     $st = db()->prepare("SELECT COUNT(*) c FROM orders WHERE created_at > ? AND customer LIKE ?");
     $st->execute([$now - $hour, '%"phone":"' . str_replace('%','\\%',trim($customer['phone'])) . '"%']);
-    if ((int)$st->fetch()['c'] > 0) return ['error' => 'We could not place this order right now. Please try again later.'];
+    $seen = (int)$st->fetch()['c']; $st->closeCursor();   // an open read would block the write below
+    if ($seen > 0) return ['error' => 'We could not place this order right now. Please try again later.'];
   } catch (Throwable $e) {}
 
   // Per-IP cap so one machine cannot place many orders with different details.
@@ -490,15 +761,10 @@ function order_create(array $items, array $customer, ?string $userId): array {
   if ($subtotal > $maxValue)
     return ['error' => 'For large orders please contact us directly so we can arrange it properly.'];
 
-  // commit stock
-  foreach ($lineItems as $li) {
-    $p = product_get($li['productId'], true);
-    product_update($p['id'], ['stock'=>$p['stock']-$li['qty'], 'sold'=>$p['sold']+$li['qty']]);
-  }
   $delivery = $subtotal >= $s['freeDeliveryOver'] ? 0 : $s['deliveryFee'];
   $now = now_ms();
   $order = [
-    'id'=>next_order_id(),'userId'=>$userId,'items'=>$lineItems,
+    'id'=>'','userId'=>$userId,'items'=>$lineItems,
     'customer'=>[
       'name'=>trim($customer['name']),'phone'=>trim($customer['phone']),
       'address'=>trim($customer['address']),'city'=>trim($customer['city']),
@@ -508,24 +774,48 @@ function order_create(array $items, array $customer, ?string $userId): array {
     'paymentMethod'=>'COD','status'=>'Pending','statusHistory'=>[['status'=>'Pending','at'=>$now]],
     'createdAt'=>$now,
   ];
-  $st = db()->prepare("INSERT INTO orders (id,user_id,items,customer,subtotal,delivery_fee,total,payment_method,status,status_history,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)");
-  $st->execute([$order['id'],$userId,json_encode($order['items']),json_encode($order['customer']),
-    $order['subtotal'],$order['deliveryFee'],$order['total'],'COD','Pending',json_encode($order['statusHistory']),$now]);
+  // Save everything as one transaction: the stock, the order number, the
+  // order and the customer record go in together or not at all. Stock is taken
+  // only where enough is left, in the same statement that checks it, so two
+  // people buying the last box at the same moment cannot both get it.
+  try {
+    $order = db_tx(function () use ($order, $lineItems, $userId, $clientKey, $now) {
+      $take = db()->prepare("UPDATE products SET stock = stock - ?, sold = sold + ? WHERE id = ? AND stock >= ?");
+      foreach ($lineItems as $li) {
+        $take->execute([$li['qty'], $li['qty'], $li['productId'], $li['qty']]);
+        if ($take->rowCount() !== 1) throw new SoldOut($li['name']);
+      }
+      $order['id'] = next_order_id();
+      $st = db()->prepare("INSERT INTO orders (id,user_id,items,customer,subtotal,delivery_fee,total,payment_method,status,status_history,created_at,client_key)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+      $st->execute([$order['id'],$userId,json_encode($order['items']),json_encode($order['customer']),
+        $order['subtotal'],$order['deliveryFee'],$order['total'],'COD','Pending',json_encode($order['statusHistory']),$now,
+        $clientKey !== '' ? $clientKey : null]);
 
-  // upsert customer record
-  $user = $userId ? user_by_id($userId) : null;
-  if (!$user) $user = user_by_phone($order['customer']['phone']);
-  if (!$user) {
-    $user = user_create(['name'=>$order['customer']['name'],'phone'=>$order['customer']['phone'],
-      'email'=>$order['customer']['email'] ?: null,'city'=>$order['customer']['city'],'address'=>$order['customer']['address']]);
+      // upsert customer record
+      $user = $userId ? user_by_id($userId) : null;
+      if (!$user) $user = user_by_phone($order['customer']['phone']);
+      if (!$user) {
+        $user = user_create(['name'=>$order['customer']['name'],'phone'=>$order['customer']['phone'],
+          'email'=>$order['customer']['email'] ?: null,'city'=>$order['customer']['city'],'address'=>$order['customer']['address']]);
+      }
+      user_update($user['id'], [
+        'name'=>$order['customer']['name'],'phone'=>$order['customer']['phone'],
+        'city'=>$order['customer']['city'],'address'=>$order['customer']['address'],
+        'order_count'=>$user['orders']+1,'total_spent'=>$user['totalSpent']+$order['total'],'last_order_at'=>$now,
+      ]);
+      if (!$userId) { db()->prepare("UPDATE orders SET user_id=? WHERE id=?")->execute([$user['id'],$order['id']]); $order['userId']=$user['id']; }
+      return $order;
+    });
+  } catch (SoldOut $e) {
+    return ['error' => "Sorry, {$e->getMessage()} just sold out. Please adjust your cart."];
+  } catch (Throwable $e) {
+    // Two presses of the same checkout racing each other: the second insert
+    // hits the unique key, and the first one's order is the answer.
+    if ($clientKey !== '' && ($prev = order_by_client_key($clientKey))) return ['order' => $prev, 'repeat' => true];
+    throw $e;
   }
-  user_update($user['id'], [
-    'name'=>$order['customer']['name'],'phone'=>$order['customer']['phone'],
-    'city'=>$order['customer']['city'],'address'=>$order['customer']['address'],
-    'order_count'=>$user['orders']+1,'total_spent'=>$user['totalSpent']+$order['total'],'last_order_at'=>$now,
-  ]);
-  if (!$userId) { db()->prepare("UPDATE orders SET user_id=? WHERE id=?")->execute([$user['id'],$order['id']]); $order['userId']=$user['id']; }
+  resp_cache_clear();   // stock changed
 
   // Count this IP only now that an order really exists.
   if ($ip !== '') rate_hit('order:' . $ip, $ip);
@@ -540,20 +830,54 @@ function order_create(array $items, array $customer, ?string $userId): array {
 
 // Email the shop owner when an order arrives (PHP mail, works on Hostinger).
 // Set ORDER_NOTIFY_TO (or CONTACT_EMAIL) in .env to receive these.
+/**
+ * Emails the owner that an order has come in. ORDER_NOTIFY_TO may list several
+ * addresses separated by commas; each gets its own copy. This runs after the
+ * customer already has their answer, so a slow mail server never holds up a
+ * checkout. A failed send is written to the error log; /api/diag/mail tests
+ * the mail settings.
+ */
 function notify_order(array $o): void {
-  $to = env('ORDER_NOTIFY_TO', env('CONTACT_EMAIL'));
+  $list = preg_split('/[,;\s]+/', (string) env('ORDER_NOTIFY_TO', env('CONTACT_EMAIL', '')));
+  $to = array_values(array_filter($list, fn($a) => filter_var($a, FILTER_VALIDATE_EMAIL)));
   if (!$to) return;
+
   $cur = cfg()['currency'];
-  $lines = '';
-  foreach ($o['items'] as $li)
-    $lines .= "- {$li['qty']}x {$li['name']}" . ($li['size'] ? " ({$li['size']})" : '') . " - $cur " . number_format($li['lineTotal']) . "\n";
+  $money = fn($n) => $cur . ' ' . number_format((int) $n);
+  $h = fn($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
   $c = $o['customer'];
-  $body = "New Fudgio order {$o['id']}\n\nName: {$c['name']}\nPhone: {$c['phone']}\nCity: {$c['city']}\nAddress: {$c['address']}\n"
-    . (!empty($c['notes']) ? "Notes: {$c['notes']}\n" : '')
-    . "\nItems:\n$lines\nSubtotal: $cur " . number_format($o['subtotal'])
-    . "\nDelivery: " . ($o['deliveryFee'] == 0 ? 'FREE' : "$cur " . number_format($o['deliveryFee']))
-    . "\nTOTAL: $cur " . number_format($o['total']) . " (Cash on Delivery)\n\nManage it in your admin dashboard.";
-  send_mail($to, "New order {$o['id']} - $cur " . number_format($o['total']) . ' (COD)', $body);
+  $admin = rtrim((string) env('ADMIN_URL', 'https://admin.fudgio.com'), '/');
+  $delivery = $o['deliveryFee'] == 0 ? 'FREE' : $money($o['deliveryFee']);
+
+  $lines = ''; $rows = '';
+  foreach ($o['items'] as $li) {
+    $what = "{$li['qty']} x {$li['name']}" . ($li['size'] ? " ({$li['size']})" : '');
+    $lines .= "- $what - " . $money($li['lineTotal']) . "\n";
+    $rows  .= '<tr><td style="padding:6px 0">' . $h($what) . '</td><td style="padding:6px 0;text-align:right">' . $h($money($li['lineTotal'])) . '</td></tr>';
+  }
+
+  $text = "New Fudgio order {$o['id']}\n\n"
+    . "Name: {$c['name']}\nPhone: {$c['phone']}\n" . (!empty($c['email']) ? "Email: {$c['email']}\n" : '')
+    . "City: {$c['city']}\nAddress: {$c['address']}\n" . (!empty($c['notes']) ? "Notes: {$c['notes']}\n" : '')
+    . "\nItems:\n$lines\nSubtotal: " . $money($o['subtotal']) . "\nDelivery: $delivery"
+    . "\nTOTAL: " . $money($o['total']) . " (Cash on Delivery)\n\nOpen the admin to confirm it: $admin\n";
+
+  $html = '<div style="font-family:Arial,sans-serif;max-width:520px;color:#111">'
+    . '<h2 style="margin:0 0 4px">New order ' . $h($o['id']) . '</h2>'
+    . '<p style="margin:0 0 16px;color:#555">' . $h($money($o['total'])) . ' · Cash on Delivery</p>'
+    . '<p style="margin:0 0 16px;line-height:1.5"><b>' . $h($c['name']) . '</b><br>' . $h($c['phone'])
+    . (!empty($c['email']) ? '<br>' . $h($c['email']) : '') . '<br>' . $h($c['address']) . ', ' . $h($c['city'])
+    . (!empty($c['notes']) ? '<br><i>Note: ' . $h($c['notes']) . '</i>' : '') . '</p>'
+    . '<table style="width:100%;border-collapse:collapse;border-top:1px solid #ddd">' . $rows
+    . '<tr><td style="padding:6px 0;border-top:1px solid #ddd">Delivery</td><td style="padding:6px 0;border-top:1px solid #ddd;text-align:right">' . $h($delivery) . '</td></tr>'
+    . '<tr><td style="padding:8px 0;font-weight:bold">Total</td><td style="padding:8px 0;text-align:right;font-weight:bold">' . $h($money($o['total'])) . '</td></tr></table>'
+    . '<p style="margin:18px 0 0"><a href="' . $h($admin) . '" style="background:#ff6a13;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:bold">Open the admin</a></p></div>';
+
+  $subject = "New order {$o['id']} - " . $money($o['total']) . ' (COD)';
+  foreach ($to as $addr) {
+    [$ok, $err] = send_mail($addr, $subject, $text, $html);
+    if (!$ok) error_log("Fudgio: order email for {$o['id']} to $addr failed: $err");
+  }
 }
 function orders_all(?string $userId = null): array {
   if ($userId) { $st = db()->prepare("SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC"); $st->execute([$userId]); $rows=$st->fetchAll(); }
@@ -572,11 +896,12 @@ function order_update_status(string $id, string $status): array {
   if ($status === 'Cancelled' && $o['status'] !== 'Cancelled') {
     foreach ($o['items'] as $li) {
       $p = product_get($li['productId'], true);
-      if ($p) product_update($p['id'], ['stock'=>$p['stock']+$li['qty'], 'sold'=>max(0,$p['sold']-$li['qty'])]);
+      if ($p) product_restock($p['id'], (int)$li['qty']);
     }
   }
   $hist = $o['statusHistory']; $hist[] = ['status'=>$status,'at'=>now_ms()];
   db()->prepare("UPDATE orders SET status=?, status_history=? WHERE id=?")->execute([$status, json_encode($hist), $id]);
+  resp_cache_clear();
   return ['order' => order_get($id)];
 }
 
@@ -615,10 +940,11 @@ function order_delete(string $id): bool {
   if ($o['status'] !== 'Cancelled') {
     foreach ($o['items'] as $li) {
       $p = product_get($li['productId'], true);
-      if ($p) product_update($p['id'], ['stock'=>$p['stock']+$li['qty'], 'sold'=>max(0,$p['sold']-$li['qty'])]);
+      if ($p) product_restock($p['id'], (int)$li['qty']);
     }
   }
   db()->prepare("DELETE FROM orders WHERE id=?")->execute([$id]);
+  resp_cache_clear();
   return true;
 }
 
@@ -627,23 +953,20 @@ function settings_get(): array {
   $c = cfg();
   $defaults = ['deliveryFee'=>$c['deliveryFee'], 'freeDeliveryOver'=>$c['freeDeliveryOver'], 'storeOpen'=>true, 'announcement'=>''];
   try {
-    db()->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
     $row = db()->query("SELECT v FROM settings WHERE k='store'")->fetch();
     if ($row) return array_merge($defaults, jdec($row['v'], []));
   } catch (Throwable $e) {}
   return $defaults;
 }
 function settings_set(array $patch): array {
-  db()->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
   $cur = settings_get();
   if (isset($patch['deliveryFee'])) $cur['deliveryFee'] = max(0,(int)$patch['deliveryFee']);
   if (isset($patch['freeDeliveryOver'])) $cur['freeDeliveryOver'] = max(0,(int)$patch['freeDeliveryOver']);
   if (isset($patch['storeOpen'])) $cur['storeOpen'] = !!$patch['storeOpen'];
   if (isset($patch['announcement'])) $cur['announcement'] = (string)$patch['announcement'];
   $v = json_encode($cur);
-  $driver = db_driver();
-  if ($driver==='mysql') db()->prepare("INSERT INTO settings (k,v) VALUES ('store',?) ON DUPLICATE KEY UPDATE v=?")->execute([$v,$v]);
-  else db()->prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('store',?)")->execute([$v]);
+  db_upsert('settings', 'k', 'v', 'store', $v);
+  resp_cache_clear();   // the storefront answer changed
   return $cur;
 }
 /* ---------------- admin accounts ----------------
@@ -683,7 +1006,6 @@ function admin_can(array $a, string $perm): bool {
 
 function admin_owner_name(): string {
   try {
-    db()->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
     $v = db()->query("SELECT v FROM settings WHERE k='adminOwner'")->fetchColumn();
     if (is_string($v) && trim($v) !== '') return $v;
   } catch (Throwable $e) {}
@@ -765,10 +1087,7 @@ function admin_user_delete(string $id): bool {
 function admin_owner_rename($name): array {
   $n = admin_name_check($name, 'owner');
   if (isset($n['error'])) return $n;
-  $driver = db_driver();
-  db()->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
-  if ($driver === 'mysql') db()->prepare("INSERT INTO settings (k,v) VALUES ('adminOwner',?) ON DUPLICATE KEY UPDATE v=?")->execute([$n['name'], $n['name']]);
-  else db()->prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('adminOwner',?)")->execute([$n['name']]);
+  db_upsert('settings', 'k', 'v', 'adminOwner', $n['name']);
   return ['user'=>admin_owner()];
 }
 
@@ -833,8 +1152,9 @@ function rate_hit(string $bucket, string $ip): void {
   try {
     db()->prepare("INSERT INTO rate_hits (id,bucket,ip,created_at) VALUES (?,?,?,?)")
        ->execute([gen_id(), $bucket, $ip, now_ms()]);
-    // opportunistic cleanup of anything older than a day
-    db()->prepare("DELETE FROM rate_hits WHERE created_at < ?")->execute([now_ms() - 86400000]);
+    // Clear out anything older than a day now and then, not on every hit:
+    // under load that DELETE was a second write for every request.
+    if (mt_rand(1, 200) === 1) db()->prepare("DELETE FROM rate_hits WHERE created_at < ?")->execute([now_ms() - 86400000]);
   } catch (Throwable $e) {}
 }
 function rate_count(string $bucket, int $windowMs): int {
@@ -862,18 +1182,12 @@ const CAPTCHA_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CAPTCHA_LEN      = 5;
 const CAPTCHA_TTL_MS   = 10 * 60 * 1000;
 
-function captcha_table(): void {
-  db()->exec("CREATE TABLE IF NOT EXISTS captcha (
-    id VARCHAR(40) PRIMARY KEY, answer_hash VARCHAR(80), expires_at BIGINT,
-    attempts INT DEFAULT 0, used INT DEFAULT 0, created_at BIGINT)");
-}
 
 /**
  * Issues a challenge. Returns ['id' => ..., 'image' => 'data:image/png;...'].
  * Returns ['error' => ...] when the caller is asking for them too quickly.
  */
 function captcha_create(string $ip): array {
-  captcha_table();
 
   // One machine should not be able to pull thousands of challenges looking
   // for one it has already solved, or just to burn CPU drawing images.
@@ -906,14 +1220,13 @@ function captcha_hash(string $code): string {
  * a wrong answer cannot be retried against the same image.
  */
 function captcha_check(string $id, string $answer): array {
-  captcha_table();
   $id = trim($id);
   $answer = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', $answer));
   if ($id === '' || $answer === '') return ['error' => 'Please enter the code from the image.'];
 
   $st = db()->prepare("SELECT * FROM captcha WHERE id=? LIMIT 1");
   $st->execute([$id]);
-  $row = $st->fetch();
+  $row = $st->fetch(); $st->closeCursor();   // finish the read before the write below
   if (!$row)                                    return ['error' => 'That code has expired. Please try the new image.'];
   if ((int)$row['used'] === 1)                  return ['error' => 'That code has already been used. Please try the new image.'];
   if (now_ms() > (int)$row['expires_at'])       return ['error' => 'That code has expired. Please try the new image.'];
@@ -1011,15 +1324,8 @@ function captcha_image_data(string $code): string {
    below bound the damage per number and per IP even if that is defeated.
    -------------------------------------------------------------------- */
 
-function phone_otp_table(): void {
-  db()->exec("CREATE TABLE IF NOT EXISTS phone_otp (
-    phone VARCHAR(24) PRIMARY KEY, code_hash VARCHAR(255), expires_at BIGINT,
-    attempts INT DEFAULT 0, sends INT DEFAULT 0, last_sent BIGINT,
-    verified_at BIGINT, created_at BIGINT)");
-}
 
 function phone_otp_row(string $e164): ?array {
-  phone_otp_table();
   $st = db()->prepare("SELECT * FROM phone_otp WHERE phone=? LIMIT 1");
   $st->execute([$e164]);
   return $st->fetch() ?: null;
@@ -1031,7 +1337,6 @@ function phone_otp_send(string $phone, string $ip): array {
   if ($e164 === '') return ['error' => 'Please enter a valid Pakistani mobile number, like 0300 1234567.'];
   if (!sms_ready())  return ['error' => 'Phone verification is not available right now. Please contact us to order.'];
 
-  phone_otp_table();
   $now = now_ms();
   $row = phone_otp_row($e164);
 
@@ -1105,6 +1410,14 @@ function phone_otp_consume(string $phone): void {
 }
 
 /* ---------------- visitor tracking ---------------- */
+/** How many page views this IP has recorded in the last hour (an indexed count). */
+function visits_from_ip(string $ip): int {
+  try {
+    $st = db()->prepare("SELECT COUNT(*) FROM visits WHERE ip=? AND created_at > ?");
+    $st->execute([substr($ip, 0, 64), now_ms() - 3600000]);
+    return (int) $st->fetchColumn();
+  } catch (Throwable $e) { return 0; }
+}
 function record_visit(string $page, string $visitor, string $ip, string $ref, string $ua): void {
   try {
     // Everything here comes from the browser, so strip markup before storing.
@@ -1115,35 +1428,51 @@ function record_visit(string $page, string $visitor, string $ip, string $ref, st
                   clean_text($ref,255), clean_text($ua,255), now_ms()]);
   } catch (Throwable $e) { /* never break the page over analytics */ }
 }
+/**
+ * Visitor numbers for the dashboard, counted by the database with indexes.
+ * This used to load every visit ever recorded into PHP, which after a big
+ * campaign (hundreds of thousands of rows) would run out of memory.
+ */
 function visit_stats(): array {
+  $empty = ['totalViews'=>0,'uniqueVisitors'=>0,'viewsToday'=>0,'visitorsToday'=>0,'topPages'=>[],'byDay'=>[]];
   try {
-    $rows = db()->query("SELECT visitor,page,created_at FROM visits")->fetchAll();
-  } catch (Throwable $e) { return ['totalViews'=>0,'uniqueVisitors'=>0,'viewsToday'=>0,'visitorsToday'=>0,'topPages'=>[],'byDay'=>[]]; }
-  $todayStart = strtotime('today') * 1000;
-  $visitors = []; $visitorsToday = []; $pages = []; $viewsToday = 0;
-  foreach ($rows as $r) {
-    $visitors[$r['visitor']] = true;
-    $pages[$r['page']] = ($pages[$r['page']] ?? 0) + 1;
-    if ((int)$r['created_at'] >= $todayStart) { $viewsToday++; $visitorsToday[$r['visitor']] = true; }
-  }
-  arsort($pages);
-  $topPages = [];
-  foreach (array_slice($pages, 0, 8, true) as $p => $n) $topPages[] = ['page'=>$p ?: '/', 'views'=>$n];
-  $byDay = [];
-  for ($i=13;$i>=0;$i--) {
-    $start = strtotime("today -$i days")*1000; $end=$start+86400000;
-    $v = 0; foreach ($rows as $r) if ((int)$r['created_at']>=$start && (int)$r['created_at']<$end) $v++;
-    $byDay[] = ['label'=>date('M j', (int)($start/1000)), 'views'=>$v];
-  }
-  return [
-    'totalViews'=>count($rows), 'uniqueVisitors'=>count($visitors),
-    'viewsToday'=>$viewsToday, 'visitorsToday'=>count($visitorsToday),
-    'topPages'=>$topPages, 'byDay'=>$byDay,
-  ];
+    $one = function (string $sql, array $args = []) { $st = db()->prepare($sql); $st->execute($args); return (int) $st->fetchColumn(); };
+    $todayStart = strtotime('today') * 1000;
+    $total    = $one("SELECT COUNT(*) FROM visits");
+    $unique   = $one("SELECT COUNT(DISTINCT visitor) FROM visits");
+    $today    = $one("SELECT COUNT(*) FROM visits WHERE created_at >= ?", [$todayStart]);
+    $uToday   = $one("SELECT COUNT(DISTINCT visitor) FROM visits WHERE created_at >= ?", [$todayStart]);
+    $st = db()->prepare("SELECT page, COUNT(*) AS n FROM visits WHERE created_at >= ? GROUP BY page ORDER BY n DESC LIMIT 8");
+    $st->execute([$todayStart - 29 * 86400000]);
+    $topPages = array_map(fn($r) => ['page'=>$r['page'] ?: '/', 'views'=>(int)$r['n']], $st->fetchAll());
+    $byDay = [];
+    for ($i = 13; $i >= 0; $i--) {
+      $start = strtotime("today -$i days") * 1000;
+      $byDay[] = ['label'=>date('M j', (int)($start/1000)),
+        'views'=>$one("SELECT COUNT(*) FROM visits WHERE created_at >= ? AND created_at < ?", [$start, $start + 86400000])];
+    }
+    return ['totalViews'=>$total, 'uniqueVisitors'=>$unique, 'viewsToday'=>$today, 'visitorsToday'=>$uToday,
+      'topPages'=>$topPages, 'byDay'=>$byDay];
+  } catch (Throwable $e) { return $empty; }
+}
+
+/** A cheap fingerprint of the order list: changes when an order is added, removed or moved on. */
+function orders_signature(): array {
+  $r = db()->query("SELECT COUNT(*) AS n, MAX(created_at) AS latest, SUM(LENGTH(status_history)) AS h FROM orders")->fetch();
+  return ['count'=>(int)$r['n'], 'latest'=>(int)$r['latest'], 'sig'=>$r['n'] . '-' . $r['latest'] . '-' . $r['h']];
 }
 
 /* ---------------- analytics ---------------- */
 function analytics(): array {
+  // The dashboard refreshes after every status change and new order; with a
+  // lot of orders that is real work, so the answer is kept for 15 seconds and
+  // thrown away as soon as any order changes.
+  if (($hit = resp_cache_get('analytics', 15)) !== null && is_array($a = json_decode($hit, true))) return $a;
+  $a = analytics_compute();
+  resp_cache_put('analytics', json_encode($a));
+  return $a;
+}
+function analytics_compute(): array {
   $orders = orders_all(); $products = products_all(true); $users = users_all();
   $active = array_values(array_filter($orders, fn($o)=>$o['status']!=='Cancelled'));
   $delivered = array_values(array_filter($orders, fn($o)=>$o['status']==='Delivered'));

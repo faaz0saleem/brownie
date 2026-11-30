@@ -135,12 +135,33 @@ function api(method, url, data, cb){
   var x = new XMLHttpRequest();
   x.open(method, url, true);
   x.setRequestHeader('Content-Type','application/json');
+  // On a very busy day a request can stall. Don't leave the shopper staring
+  // at "Placing order…" forever: give up after 25s and let them press again.
+  // The order key below means pressing again can never create a second order.
+  x.timeout = 25000;
   x.onload = function(){
     var d = {}; try{ d = JSON.parse(x.responseText)||{}; }catch(e){}
+    if(x.status>=500 && !d.error) d.error = 'We are very busy right now. Please wait a few seconds and press the button again.';
+    if(x.status===429 && !d.error) d.error = 'Too many tries in a short time. Please wait a minute and try again.';
     cb(x.status>=200 && x.status<300, d);
   };
   x.onerror = function(){ cb(false, {error:'Network error. Please check your connection and try again.'}); };
+  x.ontimeout = function(){ cb(false, {error:'This is taking longer than usual. Please press the button again. If your first try went through, you will see that same order, not a second one.'}); };
   x.send(data ? JSON.stringify(data) : null);
+}
+/* One random key per checkout, kept until an order succeeds. If the connection
+   drops after the order was saved and the shopper presses again, the server
+   sees the same key and returns that order instead of placing another. */
+function orderKey(){
+  var k = '';
+  try{ k = sessionStorage.getItem('fud_order_key') || ''; }catch(e){}
+  if(!/^[A-Za-z0-9_-]{16,64}$/.test(k)){
+    var abc='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', r=new Uint8Array(24);
+    try{ crypto.getRandomValues(r); }catch(e){ for(var i=0;i<r.length;i++) r[i]=Math.floor(Math.random()*256); }
+    k=''; for(var j=0;j<r.length;j++) k+=abc[r[j]%abc.length];
+    try{ sessionStorage.setItem('fud_order_key', k); }catch(e){}
+  }
+  return k;
 }
 
 /* ---- step indicator ---- */
@@ -319,7 +340,7 @@ function place(){
   var d = DETAILS || readDetails();
   if(!d) return;
   var body = { items: getCart().map(function(i){ return {productId:i.id, size:i.size, qty:i.qty}; }),
-               customer: d };
+               customer: d, orderKey: orderKey() };
   if(!SMS_ON){
     var answer=(document.getElementById('fCaptcha').value||'').trim();
     if(!CAPTCHA_ID){ showErr('The security check is still loading. Please wait a moment and try again.'); loadCaptcha(); return; }
@@ -344,6 +365,7 @@ function place(){
     }
     var o = r.order || {};
     localStorage.removeItem('fudgio_cart'); updateCount();
+    try{ sessionStorage.removeItem('fud_order_key'); }catch(e){}
     CAPTCHA_ID=''; DETAILS=null;
     orderDone(o.id||'', d.name, d.phone);
   });

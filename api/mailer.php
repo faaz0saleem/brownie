@@ -5,11 +5,16 @@
 declare(strict_types=1);
 
 function smtp_config(): array {
+  $host = env('SMTP_HOST', '');
+  $pass = env('SMTP_PASS', '');
+  // Google shows an App Password as four groups of letters ("abcd efgh ijkl
+  // mnop"); pasted with the spaces, Gmail would refuse it.
+  if (stripos($host, 'gmail.com') !== false) $pass = str_replace(' ', '', $pass);
   return [
-    'host'   => env('SMTP_HOST', ''),
+    'host'   => $host,
     'port'   => (int) env('SMTP_PORT', '587'),
     'user'   => env('SMTP_USER', env('CONTACT_EMAIL', '')),
-    'pass'   => env('SMTP_PASS', ''),
+    'pass'   => $pass,
     'from'   => env('SMTP_FROM', env('CONTACT_EMAIL', '')),
     'name'   => env('BRAND_NAME', 'Fudgio'),
     'secure' => env('SMTP_SECURE', 'tls'),   // 'ssl' (465) | 'tls' (587) | ''
@@ -131,14 +136,18 @@ function smtp_send(string $to, string $subject, string $text, string $html, int 
     $headers .= 'Message-ID: <' . bin2hex(random_bytes(10)) . '@fudgio.com>' . "\r\n";
     $headers .= "MIME-Version: 1.0\r\n";
 
+    // Each part is base64, wrapped at 76 characters: SMTP refuses lines over
+    // 998 characters (an HTML email is easily one long line), and base64 also
+    // carries any name or emoji a customer types without mangling it.
+    $b64 = fn(string $s) => chunk_split(base64_encode($s));
     if ($html !== '') {
       $headers .= "Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n";
-      $body  = "--$boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" . $text . "\r\n";
-      $body .= "--$boundary\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" . $html . "\r\n";
+      $body  = "--$boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" . $b64($text);
+      $body .= "--$boundary\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" . $b64($html);
       $body .= "--$boundary--\r\n";
     } else {
-      $headers .= "Content-Type: text/plain; charset=UTF-8\r\n";
-      $body = $text . "\r\n";
+      $headers .= "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n";
+      $body = $b64($text);
     }
 
     // Dot-stuffing so a line starting with "." can't terminate the message early.

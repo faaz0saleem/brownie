@@ -8,7 +8,11 @@ ini_set('session.gc_maxlifetime', (string)(60*60*24*30));
 $https = (($_SERVER['HTTPS'] ?? '') !== '' && ($_SERVER['HTTPS'] ?? '') !== 'off')
       || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
 session_set_cookie_params(['lifetime'=>60*60*24*30,'path'=>'/','httponly'=>true,'secure'=>$https,'samesite'=>'Lax']);
-session_start();
+// The PHP session is only for signed-in customers. Starting it on every
+// request wrote a session file for each anonymous visitor and locked it, which
+// made a page's parallel API calls queue behind each other. Now it starts only
+// when a request actually needs it.
+function session_on(): void { if (session_status() === PHP_SESSION_NONE) session_start(); }
 
 header('Content-Type: application/json');
 header('X-Content-Type-Options: nosniff');
@@ -57,7 +61,19 @@ function require_admin(string $perm=''): array {
   if($perm!=='' && !admin_can($a, $perm)) err('Your account is not allowed to do that. Ask the owner for access.',403);
   return $a;
 }
-function current_user(): ?array { return isset($_SESSION['uid']) ? user_by_id($_SESSION['uid']) : null; }
+function current_user(): ?array {
+  if (session_status() === PHP_SESSION_NONE) {
+    if (empty($_COOKIE[session_name()])) return null;   // never signed in: no session to read
+    session_on();
+  }
+  return isset($_SESSION['uid']) ? user_by_id($_SESSION['uid']) : null;
+}
+/** Sends a public JSON answer that browsers may reuse for a few seconds. */
+function out_cacheable(string $json, int $seconds): void {
+  header('Cache-Control: public, max-age=' . $seconds);
+  header('Vary: X-Admin-Token');
+  echo $json; exit;
+}
 function public_user(?array $u): ?array { return $u ? ['id'=>$u['id'],'name'=>$u['name'],'email'=>$u['email'],'phone'=>$u['phone'],'avatarUrl'=>$u['avatarUrl']??null,'city'=>$u['city'],'address'=>$u['address'],'orders'=>$u['orders'],'totalSpent'=>$u['totalSpent']] : null; }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -70,8 +86,16 @@ try {
   // ---- health ----
   if ($path==='health' || $path==='healthz') {
     $envPath = dirname(__DIR__).'/.env';
-    $r = ['ok'=>true, 'driver'=>db_driver(), 'time'=>date('c'),
-      'envExpectedAt'=>$envPath, 'envFileFound'=>is_file($envPath), 'dbHostSet'=>(bool)env('DB_HOST')];
+    // If the database cannot be reached at all (a stopped Cloud SQL instance,
+    // say), say so plainly instead of a bare "Server error".
+    try { $driver = db_driver(); }
+    catch (Throwable $e) {
+      out(['ok'=>false, 'database'=>env('DATABASE_URL') ? 'pgsql' : (env('DB_HOST') ? 'mysql' : 'sqlite'),
+        'dbError'=>'Cannot connect: ' . $e->getMessage(), 'pdoDrivers'=>PDO::getAvailableDrivers(), 'time'=>date('c')], 503);
+    }
+    $r = ['ok'=>true, 'driver'=>$driver, 'time'=>date('c'),
+      'envExpectedAt'=>$envPath, 'envFileFound'=>is_file($envPath), 'dbHostSet'=>(bool)env('DB_HOST'),
+      'databaseUrlSet'=>(bool)env('DATABASE_URL'), 'pdoDrivers'=>PDO::getAvailableDrivers()];
     try {
       $r['orders'] = (int) db()->query("SELECT COUNT(*) c FROM orders")->fetch()['c'];
       $r['products'] = (int) db()->query("SELECT COUNT(*) c FROM products")->fetch()['c'];
@@ -92,8 +116,9 @@ try {
   // from here rather than hardcode a copy, or the cart would quote one total
   // and the customer be charged another.
   if (($path==='announcement' || $path==='storefront') && $method==='GET') {
+    if (($hit = resp_cache_get('storefront', 10)) !== null) out_cacheable($hit, 10);
     $s = settings_get();
-    out([
+    $json = json_encode([
       'announcement'     => $s['announcement'] ?? '',
       'storeOpen'        => (bool)($s['storeOpen'] ?? true),
       'deliveryFee'      => (int)($s['deliveryFee'] ?? cfg()['deliveryFee']),
@@ -102,16 +127,15 @@ try {
       // Tells the checkout whether to show the SMS verification step.
       'smsVerification'  => sms_ready(),
     ]);
+    resp_cache_put('storefront', $json);
+    out_cacheable($json, 10);
   }
 
   // Public: record a page visit (fire-and-forget from the storefront).
   if ($path==='visit' && $method==='POST') {
     // Cheap flood guard so nobody can inflate the analytics table.
     $vip = client_ip();
-    if ($vip !== '') {
-      if (rate_count('visit:'.$vip, 3600000) >= 200) out(['ok'=>true]);
-      rate_hit('visit:'.$vip, $vip);
-    }
+    if ($vip !== '' && visits_from_ip($vip) >= 200) out(['ok'=>true]);
     $b = body(8192);
     record_visit($b['page'] ?? '/', $b['visitor'] ?? '', client_ip(), $_SERVER['HTTP_REFERER'] ?? '', $_SERVER['HTTP_USER_AGENT'] ?? '');
     out(['ok'=>true]);
@@ -228,10 +252,30 @@ try {
 
   // ---- products ----
   if ($seg[0]==='products') {
-    if (count($seg)===1 && $method==='GET') { $a=admin_from_token((string)($_SERVER['HTTP_X_ADMIN_TOKEN']??'')); out(products_all($a && admin_can($a,'products'))); }
+    if (count($seg)===1 && $method==='GET') {
+      // The admin asks for ?all=1 with its token and gets hidden products too,
+      // photos included, never cached. Everyone else gets the shared, briefly
+      // cached storefront list.
+      $tok = (string)($_SERVER['HTTP_X_ADMIN_TOKEN']??'');
+      if ($tok !== '' || isset($_GET['all'])) { $a=admin_from_token($tok); if ($a && admin_can($a,'products')) out(products_all(true)); }
+      if (($hit = resp_cache_get('products', 10)) !== null) out_cacheable($hit, 10);
+      $json = json_encode(products_public());
+      resp_cache_put('products', $json);
+      out_cacheable($json, 10);
+    }
     if (count($seg)===1 && $method==='POST') { require_admin('products'); out(product_create(body()), 201); }
     $pid = $seg[1] ?? '';
-    if (count($seg)===2 && $method==='GET') { $p=product_get($pid); $p?out($p):err('Not found',404); }
+    if (count($seg)===2 && $method==='GET') { $p=product_get($pid); $p?out(product_public($p)):err('Not found',404); }
+    // A product photo as an image file. Its URL carries a version, so it can be
+    // cached for a year: a new photo gets a new URL.
+    if (count($seg)===3 && $seg[2]==='image' && $method==='GET') {
+      $img = product_photo($pid);
+      if (!$img) err('Not found', 404);
+      header('Content-Type: ' . $img[0]);
+      header('Content-Length: ' . strlen($img[1]));
+      header('Cache-Control: ' . (isset($_GET['v']) ? 'public, max-age=31536000, immutable' : 'public, max-age=300'));
+      echo $img[1]; exit;
+    }
     if (count($seg)===2 && $method==='PATCH') { require_admin('products'); $p=product_update($pid, body()); $p?out($p):err('Not found',404); }
     if (count($seg)===2 && $method==='DELETE') { require_admin('products'); product_delete($pid)?out(['ok'=>true]):err('Not found',404); }
     if (($seg[2]??'')==='image') {
@@ -269,7 +313,7 @@ try {
         $cap = captcha_check((string)($b['captchaId'] ?? ''), (string)($b['captchaAnswer'] ?? ''));
         if (isset($cap['error'])) err($cap['error']);
       }
-      $r=order_create($b['items']??[], $cust, $u['id']??null);
+      $r=order_create($b['items']??[], $cust, $u['id']??null, (string)($b['orderKey'] ?? ''));
       if (isset($r['error'])) err($r['error']);
       // Single-use: the same confirmed number cannot be replayed for a second
       // order without asking for a new code.
@@ -291,11 +335,14 @@ try {
       elseif (function_exists('litespeed_finish_request')) litespeed_finish_request(); // LiteSpeed
       else { while (ob_get_level() > 0) @ob_end_flush(); @flush(); }
 
-      notify_order($r['order']);
+      if (empty($r['repeat'])) notify_order($r['order']);
       exit;
     }
     require_admin('orders');
     if (count($seg)===1 && $method==='GET') out(orders_all());
+    // The admin's new-order check asks this every 20 seconds and only reloads
+    // the full list when it changes.
+    if (count($seg)===2 && $seg[1]==='summary' && $method==='GET') out(orders_signature());
     $oid=$seg[1]??'';
     if (count($seg)===2 && $method==='GET'){ $o=order_get($oid); $o?out($o):err('Not found',404); }
     if (count($seg)===2 && $method==='PATCH'){ $r=order_update_status($oid, body()['status']??''); isset($r['error'])?err($r['error']):out($r['order']); }
@@ -322,17 +369,17 @@ try {
       if(strlen($pass)<6) err('Password must be at least 6 characters.');
       if(user_row_by_email($email)) err('An account with this email already exists.');
       $u=user_create(['name'=>$name,'email'=>$email,'phone'=>$b['phone']??null,'passwordHash'=>password_hash($pass,PASSWORD_BCRYPT)]);
-      session_regenerate_id(true);
+      session_on(); session_regenerate_id(true);
       $_SESSION['uid']=$u['id']; out(['user'=>public_user($u)],201);
     }
     if ($action==='login' && $method==='POST') {
       throttle('signin', 15, 900000);   // brute-force protection
       $b=body(); $row=user_row_by_email(strtolower(trim($b['email']??'')));
       if(!$row || !$row['password_hash'] || !password_verify($b['password']??'', $row['password_hash'])) err('Invalid email or password.');
-      session_regenerate_id(true);
+      session_on(); session_regenerate_id(true);
       $_SESSION['uid']=$row['id']; user_update($row['id'],['last_login_at'=>now_ms()]); out(['user'=>public_user(user_by_id($row['id']))]);
     }
-    if ($action==='logout' && $method==='POST'){ $_SESSION=[]; session_destroy(); out(['ok'=>true]); }
+    if ($action==='logout' && $method==='POST'){ session_on(); $_SESSION=[]; session_destroy(); out(['ok'=>true]); }
     err('Not found',404);
   }
 

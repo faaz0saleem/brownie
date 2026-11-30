@@ -140,6 +140,32 @@ to watch the admin dashboard instead. That is the only thing you lose.
 If `SMTP_PASS` is blank the code falls back to PHP `mail()`, which most shared
 hosts either block or deliver straight to spam — so set it properly.
 
+### Sending the order alerts from a Gmail address instead
+
+Every order is emailed to `ORDER_NOTIFY_TO` (list several addresses with
+commas). To send from a Gmail account:
+
+1. On that Google account: **Security → 2-Step Verification** (turn it on),
+   then **Security → App passwords** → create one named "Fudgio". Google shows
+   16 letters; copy them (with or without the spaces).
+2. Put this in **`public_html/.env.local`** — your addresses, the app password:
+
+   ```
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=587
+   SMTP_SECURE=tls
+   SMTP_USER=<the gmail address>
+   SMTP_FROM=<the same gmail address>
+   SMTP_PASS=<the 16-letter app password>
+   ORDER_NOTIFY_TO=<who should get the alert>
+   ```
+
+3. Test it: `/api/diag/mail?token=<admin password>&to=<the alert address>`.
+
+Gmail lets a personal account send about 500 emails a day. If a campaign brings
+more orders than that, the extra alerts fail (the orders themselves are always
+saved and always show in the admin).
+
 ### Switching to Cloud SQL
 
 Same file. The site stays on the safe SQLite store until **`DB_HOST`** is set —
@@ -152,6 +178,48 @@ DB_PASSWORD=<the database password>
 
 Check it took effect at `https://fudgio.com/api/health` — `driver` should read
 `mysql` instead of `sqlite`.
+
+### Is the database running?
+
+Open **`https://fudgio.com/api/health`**:
+
+- `"ok":true, "driver":"sqlite"` — the data is a file on your Hostinger account.
+  It cannot be "stopped"; nothing to do.
+- `"ok":true, "driver":"mysql"` — Google Cloud SQL, and it is running.
+- `"ok":false, "database":"mysql", "dbError":"Cannot connect…"` — the Cloud SQL
+  instance is stopped (often billing or an ended free trial). Either start it
+  again in Google Cloud → SQL, or move to Supabase below.
+
+### Moving to Supabase (PostgreSQL)
+
+1. supabase.com → **New project**. Pick the region closest to your customers
+   (for Pakistan: *South Asia (Mumbai)*). Choose a database password of letters
+   and numbers only, and keep it.
+2. Project → **Connect** → **Transaction pooler** → copy the URI. It looks like
+   `postgresql://postgres.abcd…:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:6543/postgres`.
+   Put your password in place of `[YOUR-PASSWORD]`. (Use the pooler, not the
+   direct address: shared hosting usually cannot reach the direct one.)
+3. hPanel → **Advanced → PHP Configuration → PHP extensions**: tick
+   **pdo_pgsql**. `/api/health` lists `pgsql` under `pdoDrivers` once it is on.
+4. Copy your existing orders, customers, products and admin users across —
+   over SSH, or as a one-off hPanel cron job:
+
+   ```
+   php ~/public_html/scripts/copy-db.php "<the URI from step 2>"
+   ```
+
+   It is safe to run twice. Skip this step only if you want to start empty.
+5. Add the URI to **`public_html/.env.local`**:
+
+   ```
+   DATABASE_URL=<the URI from step 2>
+   ```
+
+   `/api/health` should now say `"driver":"pgsql"`. The tables are created on
+   the first request; to go back, remove the line.
+
+Free Supabase projects pause after a week without traffic — open the project
+in the Supabase dashboard and press **Restore** if that happens.
 
 ---
 

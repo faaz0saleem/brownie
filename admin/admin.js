@@ -14,7 +14,7 @@ let STATUSES = ['Pending', 'Confirmed', 'Baking', 'Out for Delivery', 'Delivered
 const ADMIN_RECAPTCHA = (window.FUDGIO_ADMIN && window.FUDGIO_ADMIN.recaptcha) || { enabled: false, siteKey: '' };
 let recaptchaScriptPromise = null;
 const ORDER_ALERTS = new window.FudgioOrderAlerts({
-  refresh: () => loadOrders(),
+  refresh: () => refreshOrdersIfChanged(),
   money: (total) => RS(total),
   toast: (message) => toast(message),
   openOrders: () => document.querySelector('.nav-item[data-view="orders"]').click()
@@ -250,7 +250,7 @@ async function loadDashboard() {
   if (!vp) {
     vp = document.createElement('div'); vp.id = 'visitorsPanel'; vp.className = 'two-col';
     vp.innerHTML = `<div class="panel"><h3>👀 Visitors — last 14 days</h3><div class="panel-sub">Page views per day</div><div class="chart" id="visitsChart"></div></div>
-      <div class="panel"><h3>🔗 Top pages</h3><div class="panel-sub">Most viewed pages</div><div class="rank-list" id="topPages"></div></div>`;
+      <div class="panel"><h3>🔗 Top pages</h3><div class="panel-sub">Most viewed pages, last 30 days</div><div class="rank-list" id="topPages"></div></div>`;
     document.getElementById('view-dashboard').appendChild(vp);
   }
   const maxV = Math.max(1, ...v.byDay.map((d) => d.views));
@@ -281,6 +281,20 @@ async function loadOrders() {
   ensureOrderToolbar();
   renderOrders();
   if (ORDER_ALERTS.observe(ORDERS).length) void loadDashboard().catch(() => {});
+}
+// Every 20 seconds the alerts ask for a tiny fingerprint of the order list and
+// download every order again only when it changed. With thousands of orders
+// that is the difference between a few bytes and megabytes per check.
+let ORDER_SIG = '';
+async function refreshOrdersIfChanged() {
+  if (!can('orders')) return;
+  const res = await api('/orders/summary');
+  if (res.status === 404) return loadOrders();   // older server without the summary
+  if (!res.ok) throw new Error('Could not check orders');
+  const s = await res.json();
+  if (s.sig === ORDER_SIG) return;
+  await loadOrders();
+  ORDER_SIG = s.sig;
 }
 function ensureOrderToolbar() {
   if (document.getElementById('orderToolbar')) return;
@@ -363,7 +377,7 @@ function stockChip(stock) {
 }
 async function loadInventory() {
   if (!can('products')) return;
-  const products = await (await api('/products')).json();
+  const products = await (await api('/products?all=1')).json();
   const grid = document.getElementById('invGrid');
   const addBar = document.getElementById('invAddBar');
   if (!addBar) {
@@ -563,7 +577,7 @@ function parseSizes(str) {
   });
 }
 function addProduct() { showModal(productForm(null)); }
-async function editProductDetails(id) { const p = (await (await api('/products')).json()).find((x) => x.id === id); showModal(productForm(p)); }
+async function editProductDetails(id) { const p = (await (await api('/products?all=1')).json()).find((x) => x.id === id); showModal(productForm(p)); }
 async function submitProduct(id) {
   const v = (x) => document.getElementById(x).value;
   const data = { name: v('pfName'), tagline: v('pfTag'), description: v('pfDesc'), emoji: v('pfEmoji'),
@@ -624,7 +638,7 @@ async function bulkAdvance(){
 async function restockAll(){
   var qty=prompt('Restock every product to how many units?','50');
   if(!qty) return;
-  var products=await (await api('/products')).json();
+  var products=await (await api('/products?all=1')).json();
   for(const p of products){ await api('/products/'+p.id,{method:'PATCH',body:JSON.stringify({stock:parseInt(qty,10)||0})}); }
   toast('All products restocked to '+qty); loadInventory(); loadDashboard();
 }

@@ -20,6 +20,16 @@ On `admin.fudgio.com` everyone picks their name from the **Who are you?** list, 
 - Changing `ADMIN_TOKEN` signs the owner out everywhere; staff stay signed in.
 - Sign-in is limited to 20 attempts per device per 15 minutes, and 20 wrong passwords per account per hour.
 
+## Ready for busy days
+
+Tested with 200 people browsing at once and 100 orders arriving at the same moment:
+
+- Store pages are static files; each page asks the API for the products, the store settings and a visit count. Products and settings are kept for 10 seconds and served without touching the database, product photos are separate image files browsers keep for a year, and the API no longer starts a PHP session for anonymous visitors.
+- Database setup (tables, indexes, migrations) runs once per version instead of on every request. SQLite runs in WAL mode so reading never waits for an order being saved.
+- An order is saved in one transaction: stock is taken only where enough is left, order numbers cannot repeat, and two people cannot buy the last box. A checkout retried after a dropped connection returns the same order instead of placing a second one.
+- The admin counts visits in the database rather than loading them all, and its new-order check downloads a 70-byte fingerprint instead of every order every 20 seconds.
+- Runs on SQLite (default), MySQL (`DB_HOST`) or PostgreSQL / Supabase (`DATABASE_URL`) — see [DEPLOY.md](DEPLOY.md). `/api/health` says which, and says plainly if the database cannot be reached.
+
 A professional, SEO-ready **brownie e-commerce store** with a fully separate **admin dashboard**.
 Cash on Delivery only. User accounts with auto-login, order tracking, and a MySQL
 (Google Cloud SQL) database — with a zero-config local fallback so it runs anywhere.
