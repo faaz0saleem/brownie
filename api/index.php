@@ -46,9 +46,63 @@ function throttle(string $bucket, int $max, int $windowMs){
   if (rate_count($bucket.':'.$ip, $windowMs) >= $max) err('Too many requests. Please slow down and try again shortly.', 429);
   rate_hit($bucket.':'.$ip, $ip);
 }
-function client_ip(){ $ip = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? ''; return trim(explode(',', $ip)[0]); }
-function ip_allowed(){ $allow = env('ADMIN_ALLOW_IP'); if(!$allow) return true; $ip=client_ip(); foreach(explode(',',$allow) as $a){ if(trim($a)!=='' && trim($a)===$ip) return true; } return false; }
-function admin_token(): string { return (string)($_SERVER['HTTP_X_ADMIN_TOKEN'] ?? ($_GET['token']??'')); }
+/** Whether an address is in one of Cloudflare's published ranges. */
+function from_cloudflare(string $ip): bool {
+  static $ranges = ['173.245.48.0/20','103.21.244.0/22','103.22.200.0/22','103.31.4.0/22','141.101.64.0/18',
+    '108.162.192.0/18','190.93.240.0/20','188.114.96.0/20','197.234.240.0/22','198.41.128.0/17','162.158.0.0/15',
+    '104.16.0.0/13','104.24.0.0/14','172.64.0.0/13','131.0.72.0/22','2400:cb00::/32','2606:4700::/32',
+    '2803:f800::/32','2405:b500::/32','2405:8100::/32','2a06:98c0::/29','2c0f:f248::/32'];
+  $bin = @inet_pton($ip); if ($bin === false) return false;
+  foreach ($ranges as $r) {
+    [$net, $bits] = explode('/', $r); $nb = inet_pton($net);
+    if (strlen($nb) !== strlen($bin)) continue;
+    $bytes = intdiv((int)$bits, 8); $rem = (int)$bits % 8;
+    if (substr($bin, 0, $bytes) !== substr($nb, 0, $bytes)) continue;
+    if ($rem && ((ord($bin[$bytes]) ^ ord($nb[$bytes])) & (0xFF << (8 - $rem)) & 0xFF)) continue;
+    return true;
+  }
+  return false;
+}
+/**
+ * The visitor's address for rate limits and analytics. Behind Cloudflare the
+ * real one is in CF-Connecting-IP (trusted only when the request truly comes
+ * from Cloudflare). Otherwise the first X-Forwarded-For entry is used, as
+ * before: a proxy in front of the host may put the real address there, and
+ * guessing wrong would lump every customer under one address.
+ */
+function client_ip(){
+  $remote = $_SERVER['REMOTE_ADDR'] ?? '';
+  $cf = trim($_SERVER['HTTP_CF_CONNECTING_IP'] ?? '');
+  if ($cf !== '' && from_cloudflare($remote) && filter_var($cf, FILTER_VALIDATE_IP)) return $cf;
+  $ip = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $remote;
+  return trim(explode(',', $ip)[0]);
+}
+/**
+ * The address for the admin IP lock, where being fooled matters: anyone can
+ * send an X-Forwarded-For header, so it is only believed when the connection
+ * itself comes from a private network (a proxy inside the host) or Cloudflare.
+ */
+function client_ip_strict(): string {
+  $remote = $_SERVER['REMOTE_ADDR'] ?? '';
+  if (from_cloudflare($remote)) { $cf = trim($_SERVER['HTTP_CF_CONNECTING_IP'] ?? ''); return filter_var($cf, FILTER_VALIDATE_IP) ? $cf : $remote; }
+  if (!filter_var($remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+    $hops = array_values(array_filter(array_map('trim', explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''))));
+    $last = end($hops);   // added by the proxy we trust, not by the visitor
+    if ($last && filter_var($last, FILTER_VALIDATE_IP)) return $last;
+  }
+  return $remote;
+}
+function ip_allowed(){ $allow = env('ADMIN_ALLOW_IP'); if(!$allow) return true; $ip=client_ip_strict(); foreach(explode(',',$allow) as $a){ if(trim($a)!=='' && trim($a)===$ip) return true; } return false; }
+/**
+ * The admin token from the x-admin-token header. Only the diagnostics pages,
+ * which the owner opens by hand in a browser, also take ?token= — anywhere
+ * else a password in the URL would end up in logs and browser history.
+ */
+function admin_token(): string {
+  $h = (string)($_SERVER['HTTP_X_ADMIN_TOKEN'] ?? '');
+  if ($h !== '') return $h;
+  return (($GLOBALS['seg'][0] ?? '') === 'diag') ? (string)($_GET['token'] ?? '') : '';
+}
 /**
  * Lets the request through only for a signed-in admin who may use $perm
  * ('owner' for things only the owner can do; '' for any signed-in admin).
@@ -88,10 +142,17 @@ try {
     $envPath = dirname(__DIR__).'/.env';
     // If the database cannot be reached at all (a stopped Cloud SQL instance,
     // say), say so plainly instead of a bare "Server error".
+    // Server paths, settings and raw errors help an attacker, so the public
+    // answer only says whether it works; add ?token=<admin password> for detail.
+    $owner = false;
+    $t = (string)($_GET['token'] ?? ($_SERVER['HTTP_X_ADMIN_TOKEN'] ?? ''));
+    if ($t !== '' && cfg()['adminToken'] !== '' && hash_equals(cfg()['adminToken'], $t)) $owner = true;
     try { $driver = db_driver(); }
     catch (Throwable $e) {
-      out(['ok'=>false, 'database'=>env('DATABASE_URL') ? 'pgsql' : (env('DB_HOST') ? 'mysql' : 'sqlite'),
-        'dbError'=>'Cannot connect: ' . $e->getMessage(), 'pdoDrivers'=>PDO::getAvailableDrivers(), 'time'=>date('c')], 503);
+      $r = ['ok'=>false, 'database'=>env('DATABASE_URL') ? 'pgsql' : (env('DB_HOST') ? 'mysql' : 'sqlite'),
+        'dbError'=>'Cannot connect to the database.', 'time'=>date('c')];
+      if ($owner) { $r['dbError'] = 'Cannot connect: ' . $e->getMessage(); $r['pdoDrivers'] = PDO::getAvailableDrivers(); }
+      out($r, 503);
     }
     $r = ['ok'=>true, 'driver'=>$driver, 'time'=>date('c'),
       'envExpectedAt'=>$envPath, 'envFileFound'=>is_file($envPath), 'dbHostSet'=>(bool)env('DB_HOST'),
@@ -101,6 +162,7 @@ try {
       $r['products'] = (int) db()->query("SELECT COUNT(*) c FROM products")->fetch()['c'];
       $r['visits'] = (int) db()->query("SELECT COUNT(*) c FROM visits")->fetch()['c'];
     } catch (Throwable $e) { $r['dbError'] = $e->getMessage(); }
+    if (!$owner) out(['ok'=>!isset($r['dbError']), 'driver'=>$driver, 'time'=>$r['time'], 'products'=>$r['products'] ?? null, 'hint'=>'Add ?token=<admin password> for details.']);
     if (db_driver()==='sqlite') {
       $p = $GLOBALS['__fudgio_sqlite'] ?? '';
       $r['sqlitePath'] = $p; $r['sqliteExists'] = $p && is_file($p);
@@ -137,8 +199,16 @@ try {
     $vip = client_ip();
     if ($vip !== '' && visits_from_ip($vip) >= 200) out(['ok'=>true]);
     $b = body(8192);
-    record_visit($b['page'] ?? '/', $b['visitor'] ?? '', client_ip(), $_SERVER['HTTP_REFERER'] ?? '', $_SERVER['HTTP_USER_AGENT'] ?? '');
+    $ua = (string)($_SERVER['HTTP_USER_AGENT'] ?? '');
+    record_visit($b['page'] ?? '/', $b['visitor'] ?? '', client_ip(), $_SERVER['HTTP_REFERER'] ?? '', $ua);
+    session_touch($b, $ua, true);
     out(['ok'=>true]);
+  }
+  // Public: "still on the page" every 30 seconds from a visible tab, and the
+  // cart whenever it changes. One UPDATE of an existing session, nothing else.
+  if ($path==='ping' && $method==='POST') {
+    session_touch(body(8192), (string)($_SERVER['HTTP_USER_AGENT'] ?? ''), false);
+    http_response_code(204); exit;
   }
 
   // ---- mail diagnostics (admin only) ----
@@ -335,7 +405,7 @@ try {
       elseif (function_exists('litespeed_finish_request')) litespeed_finish_request(); // LiteSpeed
       else { while (ob_get_level() > 0) @ob_end_flush(); @flush(); }
 
-      if (empty($r['repeat'])) notify_order($r['order']);
+      if (empty($r['repeat'])) { session_order((string)($b['sid'] ?? ''), $r['order']['id']); notify_order($r['order']); }
       exit;
     }
     require_admin('orders');
@@ -394,6 +464,8 @@ try {
 
   // ---- admin: analytics / users ----
   if ($path==='analytics'){ require_admin('dashboard'); out(analytics()); }
+  if ($path==='insights'){ require_admin('dashboard'); $rg=(string)($_GET['range']??'today'); out(insights(in_array($rg,['today','7d','30d'],true)?$rg:'today')); }
+  if ($path==='live'){ require_admin('dashboard'); out(live_now()); }
   if ($path==='users'){ require_admin('customers'); out(users_all()); }
   if ($path==='settings'){ require_admin('settings'); if($method==='GET') out(settings_get()); out(settings_set(body())); }
   if ($path==='export/orders'){ require_admin('orders'); header('Content-Type: text/csv'); header('Content-Disposition: attachment; filename="fudgio-orders.csv"'); echo orders_csv(); exit; }
@@ -424,7 +496,7 @@ try {
       if(!ip_allowed()) err('Forbidden: this device is not allowed to access the admin.',403);
       out(admin_accounts());
     }
-    if ($what==='me' && $method==='GET') { $a=require_admin(); out(['admin'=>$a, 'permissions'=>admin_perms()]); }
+    if ($what==='me' && $method==='GET') { $a=require_admin(); out(['admin'=>$a, 'permissions'=>admin_perms(), 'warnings'=>$a['owner'] ? security_warnings() : []]); }
     if ($what==='logout' && $method==='POST') { $t=admin_token(); if (str_starts_with($t,'s.')) admin_session_end($t); out(['ok'=>true]); }
 
     // Owner only: add, change and remove staff.

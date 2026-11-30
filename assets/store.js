@@ -82,7 +82,7 @@ function productArtHTML(p, cls){
 function money(n){ return FUDGIO.currency + ' ' + Number(n).toLocaleString('en-US'); }
 // A line with a print colour is a bandana, left over from when the shop sold them.
 function getCart(){ try{ return JSON.parse(localStorage.getItem('fudgio_cart')||'[]').filter(function(i){ return i && !i.color; }); }catch(e){ return []; } }
-function saveCart(c){ localStorage.setItem('fudgio_cart', JSON.stringify(c)); updateCount(); }
+function saveCart(c){ localStorage.setItem('fudgio_cart', JSON.stringify(c)); updateCount(); cartChanged(); }
 function cartQty(){ return getCart().reduce(function(s,i){return s+i.qty;},0); }
 function updateCount(){ var el=document.getElementById('cartCount'); if(el) el.textContent=cartQty(); }
 function cartSubtotal(){ return getCart().reduce(function(s,i){return s+i.price*i.qty;},0); }
@@ -129,14 +129,45 @@ function toast(m){ var t=document.getElementById('toast'); if(!t)return; t.textC
 function validEmail(e){ return /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/.test((e||'').trim()); }
 function validPhone(p){ var d=(p||'').replace(/\D/g,''); return d.length>=10 && d.length<=15; }
 
-/* anonymous visit tracking → admin analytics (fire-and-forget) */
+/* ---- Anonymous analytics for the admin (fire-and-forget) ----------------
+   A visitor id (kept in this browser) and a shopping session that ends after
+   30 minutes of inactivity. Each page view is counted once; a visible tab
+   says "still here" every 30 seconds and sends its cart whenever it changes,
+   so the admin can show who is on the site now, time on site, the path from
+   visit to order, and abandoned carts. No names, phones or emails are sent. */
+var FUD_VID = '', FUD_SID = '';
 (function(){
   try{
-    var vid=localStorage.getItem('fud_vid');
-    if(!vid){ vid=Date.now().toString(36)+Math.random().toString(36).slice(2,8); localStorage.setItem('fud_vid',vid); }
-    var x=new XMLHttpRequest(); x.open('POST','/api/visit',true); x.setRequestHeader('Content-Type','application/json');
-    x.send(JSON.stringify({page:location.pathname||'/', visitor:vid}));
+    FUD_VID = localStorage.getItem('fud_vid') || '';
+    if(!FUD_VID){ FUD_VID = Date.now().toString(36)+Math.random().toString(36).slice(2,8); localStorage.setItem('fud_vid', FUD_VID); }
+    var s = null; try{ s = JSON.parse(localStorage.getItem('fud_sess') || 'null'); }catch(e){}
+    if(!s || !s.id || Date.now() - s.at > 30*60*1000) s = { id: Date.now().toString(36) + Math.random().toString(36).slice(2,10) };
+    FUD_SID = s.id; s.at = Date.now(); localStorage.setItem('fud_sess', JSON.stringify(s));
   }catch(e){}
+})();
+function cartSnapshot(){
+  return { items: getCart().map(function(i){ return { id:i.id, size:i.size, qty:i.qty }; }), value: cartSubtotal() };
+}
+function sendStat(url, data){
+  if(!FUD_SID) return;
+  try{
+    var s = JSON.parse(localStorage.getItem('fud_sess') || 'null');
+    if(s && s.id === FUD_SID){ s.at = Date.now(); localStorage.setItem('fud_sess', JSON.stringify(s)); }
+  }catch(e){}
+  var body = JSON.stringify(Object.assign({ sid:FUD_SID, visitor:FUD_VID, page:location.pathname || '/' }, data || {}));
+  try{
+    if(navigator.sendBeacon && navigator.sendBeacon(url, new Blob([body], { type:'application/json' }))) return;
+    var x = new XMLHttpRequest(); x.open('POST', url, true); x.setRequestHeader('Content-Type','application/json'); x.send(body);
+  }catch(e){}
+}
+var _cartTimer = null;
+function cartChanged(){ clearTimeout(_cartTimer); _cartTimer = setTimeout(function(){ sendStat('/api/ping', { cart: cartSnapshot() }); }, 800); }
+(function(){
+  var utm = ''; try{ utm = new URLSearchParams(location.search).get('utm_source') || ''; }catch(e){}
+  sendStat('/api/visit', { ref: document.referrer || '', utm: utm, cart: cartSnapshot() });
+  setInterval(function(){ if(document.visibilityState === 'visible') sendStat('/api/ping'); }, 30000);
+  // Leaving or hiding the tab records the last moment the visitor was here.
+  document.addEventListener('visibilitychange', function(){ if(document.visibilityState === 'hidden') sendStat('/api/ping'); });
 })();
 
 /* ---- Store settings: announcement bar, delivery pricing, open/closed ----

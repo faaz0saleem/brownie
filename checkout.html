@@ -37,7 +37,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap"/></noscript>
-<link rel="stylesheet" href="/assets/store.css?v=67a364ac"/>
+<link rel="stylesheet" href="/assets/store.css?v=03b93b97"/>
 </head>
 <body>
 <header class="site-header"><div class="wrap nav">
@@ -91,7 +91,7 @@
 </div></footer>
 <div class="toast" id="toast"></div>
 
-<script src="/assets/store.js?v=67a364ac"></script>
+<script src="/assets/store.js?v=03b93b97"></script>
 <script>
 document.getElementById('yr').textContent=new Date().getFullYear();
 function summaryHtml(){
@@ -340,7 +340,7 @@ function place(){
   var d = DETAILS || readDetails();
   if(!d) return;
   var body = { items: getCart().map(function(i){ return {productId:i.id, size:i.size, qty:i.qty}; }),
-               customer: d, orderKey: orderKey() };
+               customer: d, orderKey: orderKey(), sid: FUD_SID };
   if(!SMS_ON){
     var answer=(document.getElementById('fCaptcha').value||'').trim();
     if(!CAPTCHA_ID){ showErr('The security check is still loading. Please wait a moment and try again.'); loadCaptcha(); return; }
@@ -405,6 +405,8 @@ function refreshSummary(){
 }
 
 render();
+// Tells the admin's funnel this visit reached checkout (with what was in the cart).
+if(getCart().length) sendStat('/api/ping', { checkout: 1, cart: cartSnapshot() });
 loadLiveStock(refreshSummary);    // admin photos + live prices in the totals
 onStoreSettings(function(){
   refreshSummary();               // real delivery fee / free-delivery threshold

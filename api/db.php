@@ -40,6 +40,24 @@ function env_all(): array {
   foreach ($env as $k => $_) { $r = getenv($k); if ($r !== false) $env[$k] = $r; }
   return $env;
 }
+/** True when a setting's live value is the one written in the committed .env — that is, public on GitHub. */
+function env_is_public(string $k): bool {
+  $committed = env_read_file(__DIR__ . '/../.env', [])[$k] ?? '';
+  return $committed !== '' && (string) env($k, '') === $committed;
+}
+/** Plain-language security problems the owner should fix, shown in the admin until they are. */
+function security_warnings(): array {
+  $w = [];
+  if (env_is_public('ADMIN_TOKEN'))
+    $w[] = 'Your main admin password is written in the public GitHub repository (.env), so anyone can sign in as you. Put a new one in public_html/.env.local as ADMIN_TOKEN=… (DEPLOY.md, first section).';
+  elseif (strlen(cfg()['adminToken']) < 12)
+    $w[] = 'Your main admin password is short. Use at least 12 characters (ADMIN_TOKEN in public_html/.env.local).';
+  if (env_is_public('SMTP_PASS'))
+    $w[] = 'The mailbox password is written in the public GitHub repository (.env). Change it in hPanel → Emails, and keep the new one only in public_html/.env.local.';
+  if (env('DB_HOST') && env_is_public('DB_PASSWORD'))
+    $w[] = 'The database password is written in the public GitHub repository (.env). Change it, and keep the new one only in public_html/.env.local.';
+  return $w;
+}
 function env(string $k, $default = null) {
   $e = env_all();
   if (array_key_exists($k, $e) && $e[$k] !== '') return $e[$k];
@@ -48,12 +66,17 @@ function env(string $k, $default = null) {
 }
 
 /* ---------------- config ---------------- */
+// "Today", busiest hours and email dates follow the shop's own clock.
+date_default_timezone_set((string) (env('TIMEZONE', 'Asia/Karachi') ?: 'Asia/Karachi'));
+
 function cfg(): array {
   return [
     'currency'        => env('CURRENCY', 'Rs'),
     'freeDeliveryOver'=> (int) env('FREE_DELIVERY_OVER', '2500'),
     'deliveryFee'     => (int) env('DELIVERY_FEE', '150'),
-    'adminToken'      => env('ADMIN_TOKEN', 'Faaz12345'),
+    // No fallback: a password written in the code is a password anyone can read.
+    // Without ADMIN_TOKEN the owner account simply cannot sign in.
+    'adminToken'      => (string) env('ADMIN_TOKEN', ''),
     'brandName'       => env('BRAND_NAME', 'Fudgio'),
     'adminDomain'     => env('ADMIN_DOMAIN', 'admin.fudgio.com'),
     'siteUrl'         => env('SITE_URL', 'https://fudgio.com'),
@@ -149,7 +172,7 @@ function db_connect_pgsql(string $url): PDO {
    any real work. Now it runs once per DB_VERSION: a single cheap read tells
    every later request the database is already set up. Bump DB_VERSION whenever
    db_setup() changes what it creates. */
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 function db_init(PDO $pdo, string $driver): void {
   if (db_version($pdo) >= DB_VERSION) return;
@@ -234,6 +257,12 @@ function db_setup(PDO $pdo, string $driver): void {
   $pdo->exec("CREATE TABLE IF NOT EXISTS rate_hits (
     id VARCHAR(40) PRIMARY KEY, bucket VARCHAR(80), ip VARCHAR(64), created_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
+  // One row per shopping visit (30 minutes of inactivity starts a new one):
+  // what the admin's live view, time on site, funnel and abandoned carts read.
+  $pdo->exec("CREATE TABLE IF NOT EXISTS sessions (
+    id VARCHAR(40) PRIMARY KEY, visitor VARCHAR(40), started_at BIGINT, last_seen BIGINT,
+    page VARCHAR(191), landing VARCHAR(191), source VARCHAR(80), device VARCHAR(12), pages INT DEFAULT 1,
+    cart_items TEXT, cart_value INT DEFAULT 0, cart_at BIGINT, checkout_at BIGINT, order_id VARCHAR(40), ordered_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS counters (name VARCHAR(40) PRIMARY KEY, value BIGINT)");
   // Admin staff accounts and their sign-ins (see "admin accounts" below).
   $pdo->exec("CREATE TABLE IF NOT EXISTS admin_users (
@@ -263,6 +292,8 @@ function db_setup(PDO $pdo, string $driver): void {
   db_index($pdo, 'idx_users_email', 'users', 'email', false, $driver);
   db_index($pdo, 'idx_captcha_expiry', 'captcha', 'expires_at', false, $driver);
   db_index($pdo, 'idx_admin_sessions_user', 'admin_sessions', 'user_id', false, $driver);
+  db_index($pdo, 'idx_sessions_seen', 'sessions', 'last_seen', false, $driver);
+  db_index($pdo, 'idx_sessions_start', 'sessions', 'started_at', false, $driver);
 
   $count = (int) $pdo->query("SELECT COUNT(*) AS c FROM products")->fetch()['c'];
   if ($count === 0) db_seed($pdo);
@@ -1419,6 +1450,7 @@ function visits_from_ip(string $ip): int {
   } catch (Throwable $e) { return 0; }
 }
 function record_visit(string $page, string $visitor, string $ip, string $ref, string $ua): void {
+  if (is_bot($ua)) return;   // search engines and link previews are not shoppers
   try {
     // Everything here comes from the browser, so strip markup before storing.
     $page = clean_text($page, 191);
@@ -1460,6 +1492,149 @@ function visit_stats(): array {
 function orders_signature(): array {
   $r = db()->query("SELECT COUNT(*) AS n, MAX(created_at) AS latest, SUM(LENGTH(status_history)) AS h FROM orders")->fetch();
   return ['count'=>(int)$r['n'], 'latest'=>(int)$r['latest'], 'sig'=>$r['n'] . '-' . $r['latest'] . '-' . $r['h']];
+}
+
+/* ---------------- live visitors & shopping sessions ----------------
+   Each storefront tab sends a tiny "still here" ping every 30 seconds while it
+   is visible, and its cart whenever the cart changes. A ping is one UPDATE of
+   one row by its key, so thousands of open tabs stay cheap. Sessions are only
+   created by a page view (which is rate-limited per IP), so pings for made-up
+   session ids change nothing. */
+function is_bot(string $ua): bool {
+  return $ua === '' || (bool) preg_match('/bot\b|bot\/|crawl|spider|slurp|facebookexternalhit|embedly|preview|lighthouse|headless|pingdom|uptime/i', $ua);
+}
+function device_type(string $ua): string {
+  if (preg_match('/iPad|Tablet/i', $ua)) return 'tablet';
+  if (preg_match('/Mobi|Android|iPhone/i', $ua)) return 'mobile';
+  return 'desktop';
+}
+/** Where a visit came from, in words the owner recognises. */
+function traffic_source(string $ref, string $utm): string {
+  $utm = strtolower(trim($utm));
+  if ($utm !== '') {
+    $utm = substr(preg_replace('/[^a-z0-9._ -]/', '', $utm), 0, 40);
+    $named = ['ig'=>'Instagram','instagram'=>'Instagram','fb'=>'Facebook','facebook'=>'Facebook','tiktok'=>'TikTok','whatsapp'=>'WhatsApp','wa'=>'WhatsApp','google'=>'Google'];
+    return $named[$utm] ?? ($utm ?: 'Campaign');
+  }
+  $host = strtolower((string) parse_url($ref, PHP_URL_HOST));
+  if ($host === '') return 'Direct';
+  $host = preg_replace('/^(www|m|l|lm|web|mobile)\./', '', $host);
+  if (str_ends_with($host, 'fudgio.com')) return 'Direct';
+  $known = ['google'=>'Google','bing'=>'Bing','instagram'=>'Instagram','facebook'=>'Facebook','fb.'=>'Facebook',
+    'tiktok'=>'TikTok','youtube'=>'YouTube','whatsapp'=>'WhatsApp','wa.me'=>'WhatsApp','t.co'=>'X / Twitter',
+    'twitter'=>'X / Twitter','x.com'=>'X / Twitter','pinterest'=>'Pinterest','snapchat'=>'Snapchat',
+    'reddit'=>'Reddit','duckduckgo'=>'DuckDuckGo','yahoo'=>'Yahoo','linkedin'=>'LinkedIn'];
+  foreach ($known as $needle => $name) if (str_contains($host, $needle)) return $name;
+  return substr($host, 0, 80);
+}
+/** A cart snapshot from the browser, trimmed to what the admin shows. Analytics only — never used to charge. */
+function clean_cart($cart): array {
+  if (!is_array($cart)) return [null, 0];
+  $items = [];
+  foreach (array_slice(is_array($cart['items'] ?? null) ? $cart['items'] : [], 0, 20) as $i) {
+    if (!is_array($i)) continue;
+    $items[] = ['id'=>clean_text($i['id'] ?? '', 40), 'size'=>clean_text($i['size'] ?? '', 40), 'qty'=>max(0, min(99, (int)($i['qty'] ?? 0)))];
+  }
+  return [json_encode($items), max(0, min(10000000, (int)($cart['value'] ?? 0)))];
+}
+/**
+ * Records a page view ($pageView) or a ping against the visitor's session.
+ * A page view starts the session if it is new; a ping only ever updates one.
+ */
+function session_touch(array $b, string $ua, bool $pageView): void {
+  $sid = (string)($b['sid'] ?? ''); $vid = (string)($b['visitor'] ?? '');
+  if (!preg_match('/^[a-z0-9]{8,40}$/i', $sid) || is_bot($ua)) return;
+  $now = now_ms();
+  $page = clean_text($b['page'] ?? '/', 191); if ($page === '' || $page[0] !== '/') $page = '/';
+  $set = ['last_seen = ?', 'page = ?']; $args = [$now, $page];
+  if ($pageView) $set[] = 'pages = pages + 1';
+  if (array_key_exists('cart', $b)) {
+    [$items, $value] = clean_cart($b['cart']);
+    $set[] = 'cart_items = ?'; $set[] = 'cart_value = ?'; $args[] = $items; $args[] = $value;
+    if ($value > 0) { $set[] = 'cart_at = COALESCE(cart_at, ?)'; $args[] = $now; }
+  }
+  if (!empty($b['checkout'])) { $set[] = 'checkout_at = COALESCE(checkout_at, ?)'; $args[] = $now; }
+  try {
+    $args[] = $sid; $args[] = clean_text($vid, 40);
+    $st = db()->prepare('UPDATE sessions SET ' . implode(', ', $set) . ' WHERE id = ? AND visitor = ?');
+    $st->execute($args);
+    if ($st->rowCount() > 0 || !$pageView) return;
+    [$items, $value] = clean_cart($b['cart'] ?? null);
+    db()->prepare("INSERT INTO sessions (id, visitor, started_at, last_seen, page, landing, source, device, pages, cart_items, cart_value, cart_at)
+      VALUES (?,?,?,?,?,?,?,?,1,?,?,?)")
+      ->execute([$sid, clean_text($vid, 40), $now, $now, $page, $page,
+        traffic_source((string)($b['ref'] ?? ''), (string)($b['utm'] ?? '')), device_type($ua),
+        $items, $value, $value > 0 ? $now : null]);
+    // Keep a few months; the occasional request tidies up.
+    if (mt_rand(1, 500) === 1) db()->prepare("DELETE FROM sessions WHERE last_seen < ?")->execute([$now - 120 * 86400000]);
+  } catch (Throwable $e) { /* never break a page over analytics (a racing duplicate insert lands here) */ }
+}
+/** Ties a placed order to the shopping session it came from. */
+function session_order(string $sid, string $orderId): void {
+  if (!preg_match('/^[a-z0-9]{8,40}$/i', $sid)) return;
+  try { db()->prepare("UPDATE sessions SET order_id = ?, ordered_at = ?, cart_value = 0 WHERE id = ?")->execute([$orderId, now_ms(), $sid]); }
+  catch (Throwable $e) {}
+}
+
+/** Who is on the shop right now: anyone seen in the last 70 seconds. */
+function live_now(): array {
+  $since = now_ms() - 70000;
+  $st = db()->prepare("SELECT page, COUNT(*) AS n, SUM(CASE WHEN cart_value > 0 THEN 1 ELSE 0 END) AS carts FROM sessions WHERE last_seen >= ? GROUP BY page ORDER BY n DESC");
+  $st->execute([$since]);
+  $pages = []; $total = 0; $carts = 0;
+  foreach ($st->fetchAll() as $r) { $pages[] = ['page'=>$r['page'], 'n'=>(int)$r['n']]; $total += (int)$r['n']; $carts += (int)$r['carts']; }
+  return ['count'=>$total, 'withCart'=>$carts, 'pages'=>array_slice($pages, 0, 10)];
+}
+
+/**
+ * Behaviour over a period ('today', '7d' or '30d'): time on site, the funnel
+ * from visit to order, abandoned carts, where people come from, devices and
+ * the busiest hours. All counted by the database.
+ */
+function insights(string $range): array {
+  $now = now_ms();
+  $since = $range === '30d' ? strtotime('today -29 days') * 1000 : ($range === '7d' ? strtotime('today -6 days') * 1000 : strtotime('today') * 1000);
+  $q = function (string $sql, array $args = []) { $st = db()->prepare($sql); $st->execute($args); return $st; };
+  $t = $q("SELECT COUNT(*) AS n, AVG(last_seen - started_at) AS avg_ms,
+      SUM(CASE WHEN cart_at IS NOT NULL THEN 1 ELSE 0 END) AS carted,
+      SUM(CASE WHEN checkout_at IS NOT NULL THEN 1 ELSE 0 END) AS checkout,
+      SUM(CASE WHEN order_id IS NOT NULL THEN 1 ELSE 0 END) AS ordered,
+      SUM(CASE WHEN pages <= 1 AND last_seen - started_at < 15000 THEN 1 ELSE 0 END) AS bounced
+    FROM sessions WHERE started_at >= ?", [$since])->fetch();
+  $idle = $now - 30 * 60000;   // a cart untouched for 30 minutes counts as abandoned
+  $ab = $q("SELECT COUNT(*) AS n, SUM(cart_value) AS v FROM sessions WHERE started_at >= ? AND cart_value > 0 AND order_id IS NULL AND last_seen < ?", [$since, $idle])->fetch();
+  $list = $q("SELECT started_at, last_seen, cart_items, cart_value, pages, device, source, landing, checkout_at FROM sessions
+      WHERE started_at >= ? AND cart_value > 0 AND order_id IS NULL AND last_seen < ? ORDER BY last_seen DESC LIMIT 30", [$since, $idle])->fetchAll();
+  $sources = $q("SELECT source, COUNT(*) AS n, SUM(CASE WHEN order_id IS NOT NULL THEN 1 ELSE 0 END) AS o FROM sessions WHERE started_at >= ? GROUP BY source ORDER BY n DESC LIMIT 8", [$since])->fetchAll();
+  $devices = $q("SELECT device, COUNT(*) AS n FROM sessions WHERE started_at >= ? GROUP BY device ORDER BY n DESC", [$since])->fetchAll();
+  $landing = $q("SELECT landing, COUNT(*) AS n FROM sessions WHERE started_at >= ? GROUP BY landing ORDER BY n DESC LIMIT 6", [$since])->fetchAll();
+
+  // Busiest hours, in the shop's time zone, counted in SQL whatever the database.
+  $off = (new DateTimeZone(date_default_timezone_get()))->getOffset(new DateTime('now'));
+  $hourExpr = db_driver() === 'mysql' ? "FLOOR(MOD(started_at DIV 1000 + $off, 86400) / 3600)" : "((started_at / 1000 + $off) % 86400) / 3600";
+  $hours = array_fill(0, 24, 0);
+  foreach ($q("SELECT $hourExpr AS h, COUNT(*) AS n FROM sessions WHERE started_at >= ? GROUP BY $hourExpr", [$since])->fetchAll() as $r)
+    $hours[max(0, min(23, (int)$r['h']))] = (int)$r['n'];
+
+  $names = [];
+  foreach (db()->query("SELECT id, slug, name FROM products")->fetchAll() as $p) { $names[$p['id']] = $p['name']; $names[$p['slug']] = $p['name']; }
+  $n = (int)$t['n'];
+  return [
+    'range' => $range, 'live' => live_now(),
+    'sessions' => $n, 'avgSeconds' => (int) round(((float)$t['avg_ms']) / 1000),
+    'bounced' => (int)$t['bounced'],
+    'funnel' => ['visited'=>$n, 'carted'=>(int)$t['carted'], 'checkout'=>(int)$t['checkout'], 'ordered'=>(int)$t['ordered']],
+    'browsedOnly' => max(0, $n - (int)$t['carted']),
+    'abandoned' => ['count'=>(int)$ab['n'], 'value'=>(int)$ab['v'], 'list'=>array_map(function ($r) use ($names) {
+      $items = array_map(fn($i) => ['name'=>$names[$i['id']] ?? $i['id'], 'size'=>$i['size'], 'qty'=>$i['qty']], jdec($r['cart_items']));
+      return ['startedAt'=>(int)$r['started_at'], 'lastSeen'=>(int)$r['last_seen'], 'items'=>$items, 'value'=>(int)$r['cart_value'],
+        'pages'=>(int)$r['pages'], 'device'=>$r['device'], 'source'=>$r['source'], 'landing'=>$r['landing'], 'reachedCheckout'=>$r['checkout_at'] !== null];
+    }, $list)],
+    'sources' => array_map(fn($r) => ['source'=>$r['source'], 'sessions'=>(int)$r['n'], 'orders'=>(int)$r['o']], $sources),
+    'devices' => array_map(fn($r) => ['device'=>$r['device'], 'sessions'=>(int)$r['n']], $devices),
+    'landing' => array_map(fn($r) => ['page'=>$r['landing'], 'sessions'=>(int)$r['n']], $landing),
+    'hours' => $hours,
+  ];
 }
 
 /* ---------------- analytics ---------------- */

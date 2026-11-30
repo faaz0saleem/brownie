@@ -134,13 +134,26 @@ function logout() {
   loadAccounts();
 }
 /** The signed-in account, null if the token is no longer valid, or 'offline'. */
+let WARNINGS = [];
 async function fetchMe() {
   try {
     const res = await fetch(API_BASE + '/admin/me', { credentials: 'include', headers: { 'x-admin-token': TOKEN } });
     if (res.status === 404) return { id: 'owner', name: 'Owner', owner: true, perms: [] };   // older server: one password, full access
     if (!res.ok) return null;
-    return (await res.json()).admin || null;
+    const d = await res.json();
+    WARNINGS = d.warnings || [];
+    return d.admin || null;
   } catch { return 'offline'; }
+}
+/** Security problems only the owner can fix (e.g. a password that is public), shown until fixed. */
+function showWarnings() {
+  let box = document.getElementById('securityWarnings');
+  if (!WARNINGS.length) { if (box) box.remove(); return; }
+  if (!box) {
+    box = document.createElement('div'); box.id = 'securityWarnings'; box.className = 'security-warnings';
+    const top = document.querySelector('.topbar'); top.parentNode.insertBefore(box, top.nextSibling);
+  }
+  box.innerHTML = '<b>🔒 Fix to keep your shop safe</b><ul>' + WARNINGS.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul>';
 }
 async function showApp() {
   const me = await fetchMe();
@@ -150,10 +163,12 @@ async function showApp() {
   document.getElementById('loginScreen').style.display = 'none';
   document.getElementById('app').classList.add('show');
   applyPermissions();
+  showWarnings();
   try { const cfg = await (await api('/config')).json(); STATUSES = cfg.statuses; CUR = cfg.currency; } catch {}
   if (!TOKEN) return;
   ensureQuickBar();
   if (can('orders')) ORDER_ALERTS.start();
+  if (can('dashboard')) startLiveChip();
   refreshAll().catch(() => { if (TOKEN) toast('Could not refresh the admin. Order checks will retry.'); });
   if (location.hash === '#orders' && can('orders')) ORDER_ALERTS.openOrders();
 }
@@ -174,6 +189,7 @@ const VIEW_META = {
   customers: ['Customers', 'Your buyers and their locations'],
   settings: ['Settings', 'Delivery, store availability & more'],
   team: ['Admin users', 'Who can sign in here, and what each person can see'],
+  insights: ['Live & insights', 'Who is on the shop now, and what visitors do'],
   none: ['Welcome', 'Nothing to show yet']
 };
 function showView(view) {
@@ -183,6 +199,7 @@ function showView(view) {
   document.getElementById('viewSub').textContent = VIEW_META[view][1];
   if (view === 'settings') loadSettings();
   if (view === 'team') loadTeam();
+  if (view === 'insights') loadInsights();
   if (view === 'orders') ORDER_ALERTS.acknowledge();
 }
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
@@ -367,7 +384,16 @@ function orderDetail(id) {
       <tr><td style="padding:8px 0;border-top:1px solid var(--line);font-weight:800">Total</td><td style="text-align:right;border-top:1px solid var(--line);font-weight:800">${RS(o.total)} (COD)</td></tr></table>
     <h4 style="margin:16px 0 8px">Status timeline</h4><div style="display:flex;gap:16px;flex-wrap:wrap">${tl}</div>`);
 }
-function exportOrders() { window.location = API_BASE + '/export/orders?token=' + encodeURIComponent(TOKEN); }
+// Downloaded with the token in a header, never in the URL, where it would end
+// up in server logs and browser history.
+async function exportOrders() {
+  const res = await api('/export/orders');
+  if (!res.ok) { toast('Export failed'); return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(await res.blob());
+  a.download = 'fudgio-orders.csv'; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
 
 // ---------- Inventory ----------
 function stockChip(stock) {
@@ -856,4 +882,124 @@ async function renameOwner() {
   ME.name = d.name;
   document.getElementById('signedIn').innerHTML = 'Signed in as <b>' + esc(ME.name) + '</b> · owner';
   toast('Renamed ✓'); loadTeam();
+}
+
+
+/* ================= LIVE & INSIGHTS ================= */
+// Read from the shop's own anonymous session tracking: who is on the site now,
+// how long people stay, how many add to cart / reach checkout / order, and the
+// carts left behind. Nothing here identifies a customer.
+let INSIGHT_RANGE = 'today', LIVE_TIMER = null, CHIP_TIMER = null;
+const fmtDur = (sec) => sec >= 3600 ? Math.floor(sec / 3600) + 'h ' + Math.floor(sec % 3600 / 60) + 'm' : Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's';
+const pct = (a, b) => b ? Math.round(a / b * 1000) / 10 + '%' : '—';
+const ago = (ts) => { const m = Math.round((Date.now() - ts) / 60000); return m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; };
+
+// The "N on the site now" chip in the top bar, refreshed every 15 seconds.
+function startLiveChip() {
+  const tick = async () => {
+    try {
+      const res = await api('/live'); if (!res.ok) return;
+      const l = await res.json(); const chip = document.getElementById('liveChip');
+      chip.hidden = false; document.getElementById('liveChipN').textContent = l.count;
+    } catch {}
+  };
+  clearInterval(CHIP_TIMER); tick(); CHIP_TIMER = setInterval(tick, 15000);
+}
+
+async function loadInsights() {
+  const el = document.getElementById('insightsBody'); if (!el || !can('dashboard')) return;
+  if (!el.innerHTML) el.innerHTML = '<div class="panel muted">Loading…</div>';
+  const res = await api('/insights?range=' + INSIGHT_RANGE);
+  if (!res.ok) { el.innerHTML = '<div class="panel muted">Could not load insights.</div>'; return; }
+  renderInsights(await res.json());
+  // While this screen is open, the live panel refreshes every 10 seconds.
+  clearInterval(LIVE_TIMER);
+  LIVE_TIMER = setInterval(async () => {
+    if (!document.getElementById('view-insights').classList.contains('active')) { clearInterval(LIVE_TIMER); return; }
+    try { const r = await api('/live'); if (r.ok) renderLive(await r.json()); } catch {}
+  }, 10000);
+}
+function setInsightRange(r) { INSIGHT_RANGE = r; loadInsights(); }
+
+function renderLive(l) {
+  const box = document.getElementById('livePanel'); if (!box) return;
+  box.innerHTML = `
+    <div class="live-head"><span class="pulse"></span><div><div class="live-n">${l.count}</div><div class="muted">${l.count === 1 ? 'person' : 'people'} on the shop right now${l.withCart ? ` · <b>${l.withCart}</b> with something in their cart` : ''}</div></div></div>
+    <div class="rank-list">${l.pages.length ? l.pages.map((p) => `<div class="rank-item"><div class="r-emoji">📄</div><div class="r-body"><div class="r-name"><span>${esc(p.page)}</span><span>${p.n}</span></div>
+      <div class="r-track"><div class="r-fill" style="width:${p.n / Math.max(1, l.count) * 100}%"></div></div></div></div>`).join('') : '<div class="empty-state" style="padding:24px"><div class="em">🌙</div>Nobody on the shop this minute.</div>'}</div>`;
+  const chip = document.getElementById('liveChipN'); if (chip) chip.textContent = l.count;
+}
+
+function renderInsights(d) {
+  const f = d.funnel, a = d.abandoned;
+  const label = { today: 'today', '7d': 'the last 7 days', '30d': 'the last 30 days' }[d.range];
+  const steps = [['Visited', f.visited, '👀'], ['Added to cart', f.carted, '🛒'], ['Reached checkout', f.checkout, '📝'], ['Ordered', f.ordered, '✅']];
+  const maxH = Math.max(1, ...d.hours);
+  const devTotal = Math.max(1, d.devices.reduce((s, x) => s + x.sessions, 0));
+  document.getElementById('insightsBody').innerHTML = `
+    <div class="range-tabs">${[['today', 'Today'], ['7d', '7 days'], ['30d', '30 days']].map(([k, t]) =>
+      `<button class="${k === d.range ? 'on' : ''}" onclick="setInsightRange('${k}')">${t}</button>`).join('')}</div>
+
+    <div class="two-col insights-top">
+      <div class="panel live-panel" id="livePanel"></div>
+      <div class="kpi-grid kpi-grid-2">
+        <div class="kpi"><span class="ico">🧭</span><div class="label">Visits</div><div class="value">${d.sessions}</div><div class="foot">${label}</div></div>
+        <div class="kpi"><span class="ico">⏱️</span><div class="label">Avg time on site</div><div class="value">${fmtDur(d.avgSeconds)}</div><div class="foot">${pct(d.bounced, d.sessions)} left within 15 seconds</div></div>
+        <div class="kpi"><span class="ico">🛒</span><div class="label">Added to cart</div><div class="value">${pct(f.carted, f.visited)}</div><div class="foot">${f.carted} of ${f.visited} visits</div></div>
+        <div class="kpi"><span class="ico">✅</span><div class="label">Ordered</div><div class="value">${pct(f.ordered, f.visited)}</div><div class="foot">${f.ordered} orders · conversion rate</div></div>
+        <div class="kpi"><span class="ico">🚶</span><div class="label">Looked, didn't add</div><div class="value">${d.browsedOnly}</div><div class="foot">${pct(d.browsedOnly, d.sessions)} of visits</div></div>
+        <div class="kpi"><span class="ico">💔</span><div class="label">Abandoned carts</div><div class="value">${a.count}</div><div class="foot">${RS(a.value)} left in carts</div></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>🪜 From visit to order</h3>
+      <div class="panel-sub">Where people drop off, ${label}.</div>
+      <div class="funnel">${steps.map(([t, n, ico], i) => `
+        <div class="funnel-step">
+          <div class="funnel-label"><span>${ico} ${t}</span><b>${n}</b></div>
+          <div class="funnel-bar"><div style="width:${f.visited ? Math.max(2, n / f.visited * 100) : 0}%"></div></div>
+          <div class="funnel-note">${i === 0 ? '100%' : pct(n, f.visited) + ' of visits' + (i > 0 && steps[i - 1][1] ? ' · ' + pct(n, steps[i - 1][1]) + ' of the step before' : '')}</div>
+        </div>`).join('')}</div>
+    </div>
+
+    <div class="panel">
+      <h3>💔 Abandoned carts</h3>
+      <div class="panel-sub">Carts with brownies in them, untouched for 30 minutes and never ordered (${label}). The shop does not collect names or numbers before an order, so these are for spotting patterns — which brownies, which sources, how far people got.</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Last seen</th><th>In the cart</th><th>Value</th><th>Got to</th><th>Came from</th><th>Device</th></tr></thead>
+        <tbody>${a.list.length ? a.list.map((c) => `<tr>
+          <td class="muted" style="white-space:nowrap">${ago(c.lastSeen)}<br><span style="font-size:.76rem">${fmtDur(Math.round((c.lastSeen - c.startedAt) / 1000))} on site · ${c.pages} page${c.pages === 1 ? '' : 's'}</span></td>
+          <td>${c.items.map((i) => `${i.qty}× ${esc(i.name)}${i.size ? ` <span class="muted">(${esc(i.size)})</span>` : ''}`).join('<br>') || '—'}</td>
+          <td class="mono"><b>${RS(c.value)}</b></td>
+          <td>${c.reachedCheckout ? '<span class="badge b-out">Checkout</span>' : '<span class="badge b-pending">Cart</span>'}</td>
+          <td>${esc(c.source)}<br><span class="muted" style="font-size:.76rem">landed on ${esc(c.landing)}</span></td>
+          <td>${{ mobile: '📱 Phone', tablet: '📱 Tablet', desktop: '💻 Computer' }[c.device] || esc(c.device)}</td></tr>`).join('')
+          : '<tr><td colspan="6"><div class="empty-state" style="padding:28px"><div class="em">🎉</div>No abandoned carts in this period.</div></td></tr>'}</tbody>
+      </table></div>
+    </div>
+
+    <div class="two-col">
+      <div class="panel">
+        <h3>🔗 Where visitors come from</h3>
+        <div class="panel-sub">Visits and orders by source. Add <code>?utm_source=instagram</code> to links you post to see each campaign here.</div>
+        <div class="table-wrap"><table><thead><tr><th>Source</th><th>Visits</th><th>Orders</th><th>Converts</th></tr></thead>
+          <tbody>${d.sources.map((s) => `<tr><td><b>${esc(s.source)}</b></td><td class="mono">${s.sessions}</td><td class="mono">${s.orders}</td><td class="mono">${pct(s.orders, s.sessions)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No visits yet.</td></tr>'}</tbody></table></div>
+      </div>
+      <div class="panel">
+        <h3>📱 Devices</h3>
+        <div class="panel-sub">What people browse on.</div>
+        <div class="device-bar">${d.devices.map((x) => `<span class="dv-${esc(x.device)}" style="width:${x.sessions / devTotal * 100}%"></span>`).join('')}</div>
+        <div class="rank-list" style="margin-top:14px">${d.devices.map((x) => `<div class="r-name" style="display:flex;justify-content:space-between;padding:4px 0"><span>${{ mobile: '📱 Phone', tablet: '📱 Tablet', desktop: '💻 Computer' }[x.device] || esc(x.device)}</span><span>${x.sessions} · ${pct(x.sessions, devTotal)}</span></div>`).join('') || '<div class="muted">No visits yet.</div>'}</div>
+        <h3 style="margin-top:22px">🚪 First page people see</h3>
+        <div class="rank-list" style="margin-top:8px">${d.landing.map((x) => `<div class="r-name" style="display:flex;justify-content:space-between;padding:4px 0"><span>${esc(x.page)}</span><span>${x.sessions}</span></div>`).join('') || '<div class="muted">No visits yet.</div>'}</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>🕐 Busiest hours</h3>
+      <div class="panel-sub">When visits start, Pakistan time (${label}). Post on social media just before the peaks.</div>
+      <div class="chart hours-chart">${d.hours.map((n, h) => `<div class="bar-col"><div class="bar-val">${n || ''}</div><div class="bar" style="height:${n / maxH * 100}%" title="${h}:00 – ${n} visits"></div><div class="bar-label">${h % 3 === 0 ? (h === 0 ? '12a' : h < 12 ? h + 'a' : h === 12 ? '12p' : (h - 12) + 'p') : ''}</div></div>`).join('')}</div>
+    </div>`;
+  renderLive(d.live);
 }

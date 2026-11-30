@@ -11,7 +11,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap"/></noscript>
-  <link rel="stylesheet" href="/admin.css?v=staff-2" />
+  <link rel="stylesheet" href="/admin.css?v=insights-1" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 </head>
 <body>
@@ -41,6 +41,7 @@
       </div>
       <nav class="nav-menu">
         <button class="nav-item active" data-view="dashboard" data-perm="dashboard"><span class="ico">📊</span> Dashboard</button>
+        <button class="nav-item" data-view="insights" data-perm="dashboard"><span class="ico">👀</span> Live &amp; insights</button>
         <button class="nav-item" data-view="orders" data-perm="orders"><span class="ico">🧾</span> Orders</button>
         <button class="nav-item" data-view="inventory" data-perm="products"><span class="ico">📦</span> Products &amp; Stock</button>
         <button class="nav-item" data-view="customers" data-perm="customers"><span class="ico">👥</span> Customers</button>
@@ -59,7 +60,10 @@
           <h2 id="viewTitle">Dashboard</h2>
           <div class="sub" id="viewSub">Store overview &amp; analytics</div>
         </div>
-        <button class="refresh-btn" onclick="refreshAll()">↻ Refresh</button>
+        <div class="topbar-right">
+          <button class="live-chip" id="liveChip" type="button" hidden onclick="showView('insights')" title="People on the shop right now"><span class="dot"></span><b id="liveChipN">0</b> on the site now</button>
+          <button class="refresh-btn" onclick="refreshAll()">↻ Refresh</button>
+        </div>
       </div>
 
       <div class="order-alert-controls" aria-label="Order notification settings">
@@ -105,6 +109,11 @@
             <div class="rank-list" id="statusBreakdown"></div>
           </div>
         </div>
+      </section>
+
+      <!-- LIVE & INSIGHTS -->
+      <section class="view" id="view-insights">
+        <div id="insightsBody"></div>
       </section>
 
       <!-- ORDERS -->
@@ -167,6 +176,6 @@
   <div class="toast" id="toast"></div>
   <script src="/recaptcha-config.js"></script>
   <script src="/order-alerts.js?v=2"></script>
-  <script src="/admin.js?v=staff-2"></script>
+  <script src="/admin.js?v=insights-1"></script>
 </body>
 </html>
