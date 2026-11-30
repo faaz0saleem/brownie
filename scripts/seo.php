@@ -158,6 +158,7 @@ function schema_for(string $file): array {
     'image' => OG,
     'description' => 'Handcrafted small-batch brownies baked fresh to order and delivered across Lahore.',
     'email' => 'faaz.saleem@fudgio.com',
+    'telephone' => '+92-316-4286424',
     'servesCuisine' => 'Desserts',
     'priceRange' => 'Rs 190 – Rs 1,490',
     'currenciesAccepted' => 'PKR',

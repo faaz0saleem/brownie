@@ -108,18 +108,27 @@
       // Request permission directly from this click, never automatically on page load.
       const permission = this.canNotify() && Notification.permission === 'default'
         ? Notification.requestPermission().catch(() => 'denied') : Promise.resolve();
-      await this.unlockSound();
+      // Unlock sound alongside, not first: some browsers never settle that
+      // promise, which used to leave the button stuck on "Turn on".
+      void this.unlockSound();
       await permission;
+      this.updateStatus();   // show the result of the permission prompt straight away
       if (this.enabled && this.canNotify() && Notification.permission === 'granted') await this.worker();
       this.updateStatus();
     }
 
     updateStatus() {
-      this.button.textContent = this.enabled ? '🔔 Alerts on — turn off' : '🔔 Enable order alerts';
+      const blocked = this.canNotify() && Notification.permission === 'denied';
+      const ready = this.enabled && this.canNotify() && Notification.permission === 'granted';
+      this.button.textContent = this.enabled ? '🔔 Notifications on — turn off' : '🔔 Turn on laptop notifications';
       this.button.setAttribute('aria-pressed', String(this.enabled));
-      if (!this.enabled) this.status.textContent = 'Free on-screen alerts. Enable sound and browser notifications. Keep this admin tab open.';
-      else if (this.canNotify() && Notification.permission === 'denied') this.status.textContent = 'Sound on; browser notifications are blocked in browser settings. Keep this admin tab open.';
-      else this.status.textContent = 'Alerts on. Keep this admin tab open. Tap Test sound after reopening it; device sound settings still apply.';
+      // Until notifications really work, the controls stand out as a card.
+      const box = this.button.closest ? this.button.closest('.order-alert-controls') : null;
+      if (box) box.classList.toggle('needs-setup', !ready);
+      if (!this.enabled) this.status.textContent = 'Get a pop-up and a chime on this laptop for every new order, even while this admin is in a background tab or minimised. Free; just keep the browser open.';
+      else if (blocked) this.status.textContent = 'Your browser is blocking notifications for this site. Click the lock or settings icon left of the address bar → Notifications → Allow, then reload. On a Mac, also allow your browser in System Settings → Notifications. The chime and the banner still work.';
+      else if (!ready) this.status.textContent = 'Sound and on-screen alerts are on. This browser cannot show pop-up notifications here.';
+      else this.status.textContent = 'Notifications on for this laptop. Keep the browser open (this tab can sit in the background); a pop-up stays on screen until you click it. Tap Test sound after reopening the tab.';
     }
 
     async unlockSound() {
@@ -175,7 +184,9 @@
       // Lock-screen notices contain no customer names, phone numbers or addresses.
       const body = orders.length === 1 ? 'Order ' + orders[0].id + ' · ' + this.options.money(orders[0].total)
         : this.options.money(orders.reduce((sum, o) => sum + Number(o.total || 0), 0)) + ' total. Open admin to review.';
-      const options = { body, tag: 'fudgio-order-' + orders.map((o) => o.id).join('-'),
+      // requireInteraction keeps it on screen until clicked, so an order that
+      // arrives while you are away from the laptop is still there when you return.
+      const options = { body, tag: 'fudgio-order-' + orders.map((o) => o.id).join('-'), requireInteraction: true, renotify: true,
         icon: new URL('favicon.svg', workerUrl).href, data: { url: location.origin + location.pathname + '#orders' } };
       try {
         const registration = await this.worker();

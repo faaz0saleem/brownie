@@ -73,6 +73,10 @@ body { font-family: var(--font); background: var(--bg); color: var(--text); -web
 .order-alert-controls { margin: -8px 0 20px; }
 .order-alert-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .order-alert-controls p { margin: 8px 0 0; color: var(--dim); font-size: .82rem; line-height: 1.5; }
+/* Until laptop notifications are actually working, the controls are a card that asks for attention. */
+.order-alert-controls.needs-setup { margin: 0 0 22px; padding: 18px; border: 1px solid var(--brand); border-radius: 14px; background: linear-gradient(135deg, rgba(255,106,19,.14), rgba(255,46,136,.10)); }
+.order-alert-controls.needs-setup #enableOrderAlerts { background: linear-gradient(135deg, var(--brand), var(--brand-2)); border-color: transparent; color: var(--white); }
+.order-alert-controls.needs-setup p { color: var(--text); }
 .new-order-alert { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 16px; margin-bottom: 20px; border: 1px solid var(--brand); border-radius: 12px; background: var(--panel-2); }
 .new-order-alert[hidden] { display: none; }
 
