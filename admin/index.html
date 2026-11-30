@@ -11,7 +11,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap"/></noscript>
-  <link rel="stylesheet" href="/admin.css?v=order-alerts-1" />
+  <link rel="stylesheet" href="/admin.css?v=staff-1" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 </head>
 <body>
@@ -22,7 +22,11 @@
       <h1>Fudgio Admin</h1>
       <p>Sign in to manage orders, stock, images &amp; analytics</p>
       <div class="login-err" id="loginErr"></div>
-      <input type="password" id="loginToken" placeholder="Admin password" autocomplete="current-password" />
+      <div class="login-who" id="loginWho" hidden>
+        <label for="loginUser">Who are you?</label>
+        <select id="loginUser" autocomplete="username"></select>
+      </div>
+      <input type="password" id="loginToken" placeholder="Password" autocomplete="current-password" />
       <button id="loginBtn">Sign in →</button>
       <div class="login-hint">Private dashboard — not linked from the store.</div>
     </div>
@@ -36,13 +40,15 @@
         <span>Fudgio<small>Admin Panel</small></span>
       </div>
       <nav class="nav-menu">
-        <button class="nav-item active" data-view="dashboard"><span class="ico">📊</span> Dashboard</button>
-        <button class="nav-item" data-view="orders"><span class="ico">🧾</span> Orders</button>
-        <button class="nav-item" data-view="inventory"><span class="ico">📦</span> Products &amp; Stock</button>
-        <button class="nav-item" data-view="customers"><span class="ico">👥</span> Customers</button>
-        <button class="nav-item" data-view="settings"><span class="ico">⚙️</span> Settings</button>
+        <button class="nav-item active" data-view="dashboard" data-perm="dashboard"><span class="ico">📊</span> Dashboard</button>
+        <button class="nav-item" data-view="orders" data-perm="orders"><span class="ico">🧾</span> Orders</button>
+        <button class="nav-item" data-view="inventory" data-perm="products"><span class="ico">📦</span> Products &amp; Stock</button>
+        <button class="nav-item" data-view="customers" data-perm="customers"><span class="ico">👥</span> Customers</button>
+        <button class="nav-item" data-view="settings" data-perm="settings"><span class="ico">⚙️</span> Settings</button>
+        <button class="nav-item" data-view="team" data-perm="owner"><span class="ico">🔑</span> Admin users</button>
       </nav>
       <div class="sidebar-bottom">
+        <div class="signed-in" id="signedIn"></div>
         <button class="nav-item logout" onclick="logout()"><span class="ico">🚪</span> Log out</button>
       </div>
     </aside>
@@ -145,12 +151,22 @@
       <section class="view" id="view-settings">
         <div id="settingsBody"></div>
       </section>
+
+      <!-- ADMIN USERS (owner only) -->
+      <section class="view" id="view-team">
+        <div id="teamBody"></div>
+      </section>
+
+      <!-- Shown to an account that has been given no sections yet -->
+      <section class="view" id="view-none">
+        <div class="panel"><div class="empty-state"><div class="em">🔒</div>Your account has not been given access to any part of the admin yet.<br>Ask the owner to turn on the sections you need.</div></div>
+      </section>
     </main>
   </div>
 
   <div class="toast" id="toast"></div>
   <script src="/recaptcha-config.js"></script>
   <script src="/order-alerts.js?v=1"></script>
-  <script src="/admin.js?v=order-alerts-1"></script>
+  <script src="/admin.js?v=staff-1"></script>
 </body>
 </html>

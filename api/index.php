@@ -44,10 +44,18 @@ function throttle(string $bucket, int $max, int $windowMs){
 }
 function client_ip(){ $ip = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? ''; return trim(explode(',', $ip)[0]); }
 function ip_allowed(){ $allow = env('ADMIN_ALLOW_IP'); if(!$allow) return true; $ip=client_ip(); foreach(explode(',',$allow) as $a){ if(trim($a)!=='' && trim($a)===$ip) return true; } return false; }
-function require_admin(){
+function admin_token(): string { return (string)($_SERVER['HTTP_X_ADMIN_TOKEN'] ?? ($_GET['token']??'')); }
+/**
+ * Lets the request through only for a signed-in admin who may use $perm
+ * ('owner' for things only the owner can do; '' for any signed-in admin).
+ * Returns that admin's account.
+ */
+function require_admin(string $perm=''): array {
   if(!ip_allowed()) err('Forbidden: this device is not allowed to access the admin.',403);
-  $t=(string)($_SERVER['HTTP_X_ADMIN_TOKEN'] ?? ($_GET['token']??''));
-  if(!hash_equals(cfg()['adminToken'], $t)) err('Unauthorized.',401);
+  $a = admin_from_token(admin_token());
+  if(!$a) err('Unauthorized.',401);
+  if($perm!=='' && !admin_can($a, $perm)) err('Your account is not allowed to do that. Ask the owner for access.',403);
+  return $a;
 }
 function current_user(): ?array { return isset($_SESSION['uid']) ? user_by_id($_SESSION['uid']) : null; }
 function public_user(?array $u): ?array { return $u ? ['id'=>$u['id'],'name'=>$u['name'],'email'=>$u['email'],'phone'=>$u['phone'],'avatarUrl'=>$u['avatarUrl']??null,'city'=>$u['city'],'address'=>$u['address'],'orders'=>$u['orders'],'totalSpent'=>$u['totalSpent']] : null; }
@@ -114,7 +122,7 @@ try {
   // Reports what the mail settings look like and the real error from every
   // delivery attempt, so a failing code send can be fixed instead of guessed at.
   if ($seg[0]==='diag' && ($seg[1]??'')==='mail') {
-    require_admin();
+    require_admin('owner');
     $c = smtp_config();
     $r = [
       'smtpHost'    => $c['host'] ?: '(not set)',
@@ -165,7 +173,7 @@ try {
   // misconfigured provider can be fixed rather than guessed at. Never echoes
   // the API key or auth token.
   if ($seg[0]==='diag' && ($seg[1]??'')==='sms') {
-    require_admin();
+    require_admin('owner');
     $c = sms_config();
     $r = [
       'provider'      => $c['provider'] ?: '(not set — phone verification is off)',
@@ -220,14 +228,14 @@ try {
 
   // ---- products ----
   if ($seg[0]==='products') {
-    if (count($seg)===1 && $method==='GET') { $admin=hash_equals(cfg()['adminToken'], (string)($_SERVER['HTTP_X_ADMIN_TOKEN']??'')); out(products_all($admin)); }
-    if (count($seg)===1 && $method==='POST') { require_admin(); out(product_create(body()), 201); }
+    if (count($seg)===1 && $method==='GET') { $a=admin_from_token((string)($_SERVER['HTTP_X_ADMIN_TOKEN']??'')); out(products_all($a && admin_can($a,'products'))); }
+    if (count($seg)===1 && $method==='POST') { require_admin('products'); out(product_create(body()), 201); }
     $pid = $seg[1] ?? '';
     if (count($seg)===2 && $method==='GET') { $p=product_get($pid); $p?out($p):err('Not found',404); }
-    if (count($seg)===2 && $method==='PATCH') { require_admin(); $p=product_update($pid, body()); $p?out($p):err('Not found',404); }
-    if (count($seg)===2 && $method==='DELETE') { require_admin(); product_delete($pid)?out(['ok'=>true]):err('Not found',404); }
+    if (count($seg)===2 && $method==='PATCH') { require_admin('products'); $p=product_update($pid, body()); $p?out($p):err('Not found',404); }
+    if (count($seg)===2 && $method==='DELETE') { require_admin('products'); product_delete($pid)?out(['ok'=>true]):err('Not found',404); }
     if (($seg[2]??'')==='image') {
-      require_admin();
+      require_admin('products');
       if ($method==='PUT'){
         $img=body(8000000)['imageUrl']??'';
         if(!is_string($img)||$img==='') err('No image.');
@@ -286,12 +294,12 @@ try {
       notify_order($r['order']);
       exit;
     }
-    require_admin();
+    require_admin('orders');
     if (count($seg)===1 && $method==='GET') out(orders_all());
     $oid=$seg[1]??'';
     if (count($seg)===2 && $method==='GET'){ $o=order_get($oid); $o?out($o):err('Not found',404); }
     if (count($seg)===2 && $method==='PATCH'){ $r=order_update_status($oid, body()['status']??''); isset($r['error'])?err($r['error']):out($r['order']); }
-    if (count($seg)===2 && $method==='DELETE'){ out(['ok'=>order_delete($oid)]); }
+    if (count($seg)===2 && $method==='DELETE'){ require_admin('orders_delete'); out(['ok'=>order_delete($oid)]); }
     err('Not found',404);
   }
 
@@ -338,17 +346,51 @@ try {
   if ($path==='my/orders'){ $u=current_user(); if(!$u) err('Not signed in.',401); out(orders_all($u['id'])); }
 
   // ---- admin: analytics / users ----
-  if ($path==='analytics'){ require_admin(); out(analytics()); }
-  if ($path==='users'){ require_admin(); out(users_all()); }
-  if ($path==='settings'){ require_admin(); if($method==='GET') out(settings_get()); out(settings_set(body())); }
-  if ($path==='export/orders'){ require_admin(); header('Content-Type: text/csv'); header('Content-Disposition: attachment; filename="fudgio-orders.csv"'); echo orders_csv(); exit; }
-  if ($seg[0]==='users' && ($seg[2]??'')==='orders'){ require_admin(); out(orders_all($seg[1])); }
+  if ($path==='analytics'){ require_admin('dashboard'); out(analytics()); }
+  if ($path==='users'){ require_admin('customers'); out(users_all()); }
+  if ($path==='settings'){ require_admin('settings'); if($method==='GET') out(settings_get()); out(settings_set(body())); }
+  if ($path==='export/orders'){ require_admin('orders'); header('Content-Type: text/csv'); header('Content-Disposition: attachment; filename="fudgio-orders.csv"'); echo orders_csv(); exit; }
+  if ($seg[0]==='users' && ($seg[2]??'')==='orders'){ require_admin('customers'); out(orders_all($seg[1])); }
+
+  // ---- admin sign-in ----
+  // Body: {user: 'owner' or a staff id, password}. An older dashboard sends
+  // {token: <owner password>}, which still signs in as the owner.
   if ($path==='login' && $method==='POST'){
     if(!ip_allowed()) err('Forbidden: this device is not allowed to access the admin.',403);
-    throttle('adminlogin', 10, 900000);   // brute-force protection on the admin password
-    $ok = hash_equals(cfg()['adminToken'], (string)(body()['token']??''));
+    throttle('adminlogin', 20, 900000);   // brute-force protection, per device
+    $b = body();
+    $who = isset($b['user']) ? (string)$b['user'] : 'owner';
+    $pass = (string)($b['password'] ?? ($b['token'] ?? ''));
+    // A staff name is visible in the sign-in list, so cap guesses per account too.
+    if (rate_count('adminfail:'.$who, 3600000) >= 20) err('Too many wrong passwords for this account. Please try again in an hour.', 429);
+    $a = $pass !== '' ? admin_check_password($who, $pass) : null;
     usleep(250000);                        // constant-ish delay slows guessing further
-    out($ok?['ok'=>true]:['error'=>'Wrong password.'], $ok?200:401);
+    if (!$a) { rate_hit('adminfail:'.$who, client_ip()); err('Wrong password.', 401); }
+    out(['ok'=>true, 'token'=>admin_session_start($a), 'admin'=>$a, 'permissions'=>admin_perms()]);
+  }
+
+  // ---- admin accounts ----
+  if ($seg[0]==='admin') {
+    $what = $seg[1] ?? '';
+    // Public: the names in the sign-in list. Nothing else about the accounts.
+    if ($what==='accounts' && $method==='GET') {
+      if(!ip_allowed()) err('Forbidden: this device is not allowed to access the admin.',403);
+      out(admin_accounts());
+    }
+    if ($what==='me' && $method==='GET') { $a=require_admin(); out(['admin'=>$a, 'permissions'=>admin_perms()]); }
+    if ($what==='logout' && $method==='POST') { $t=admin_token(); if (str_starts_with($t,'s.')) admin_session_end($t); out(['ok'=>true]); }
+
+    // Owner only: add, change and remove staff.
+    if ($what==='owner' && $method==='PATCH') { require_admin('owner'); $r=admin_owner_rename(body()['name']??''); isset($r['error'])?err($r['error']):out($r['user']); }
+    if ($what==='users') {
+      require_admin('owner');
+      $uid = $seg[2] ?? '';
+      if ($uid==='' && $method==='GET')  out(['owner'=>admin_owner(), 'users'=>admin_users_all(), 'permissions'=>admin_perms()]);
+      if ($uid==='' && $method==='POST') { $r=admin_user_create(body()); isset($r['error'])?err($r['error']):out($r['user'],201); }
+      if ($uid!=='' && $method==='PATCH') { $r=admin_user_update($uid, body()); isset($r['error'])?err($r['error'], $r['error']==='Not found'?404:400):out($r['user']); }
+      if ($uid!=='' && $method==='DELETE') { admin_user_delete($uid)?out(['ok'=>true]):err('Not found',404); }
+    }
+    err('Not found',404);
   }
 
   err('Not found: '.$path, 404);

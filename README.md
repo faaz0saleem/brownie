@@ -6,6 +6,20 @@ Open the admin dashboard, sign in, and select **Enable order alerts**. Allow bro
 
 **Keep the admin tab open and signed in.** Background tabs and phone browsers may pause checks; these are not SMS or closed-browser push alerts. After reopening the page, tap **Test sound** to unlock audio again. No paid service, phone number, API key or SMS subscription is needed. Notification previews do not include customer contact details. Run `npm run test:alerts` for the alert tests.
 
+## Admin users and permissions
+
+The main admin password (`ADMIN_TOKEN`) is the **owner** account and can do everything. To give other people access, sign in as the owner and open **Admin users**:
+
+1. Type their name, set a password (at least 8 characters, or press **Make one**) and tick what they may see: Dashboard, Orders, Delete orders, Products & stock, Customers, Store settings.
+2. Tell them their password yourself. Nothing is emailed.
+
+On `admin.fudgio.com` everyone picks their name from the **Who are you?** list, enters their own password and sees only the sections ticked for them. The server checks the same permissions on every request, so a hidden section cannot be reached by calling the API directly. Only the owner can add, edit, turn off or delete admins, or rename the owner entry in the list.
+
+- Changing someone's sections takes effect straight away; their open admin reloads with the new set.
+- A new password, **Turn off** or **Delete** signs that person out on every device. Turned-off admins leave the sign-in list until turned back on.
+- Changing `ADMIN_TOKEN` signs the owner out everywhere; staff stay signed in.
+- Sign-in is limited to 20 attempts per device per 15 minutes, and 20 wrong passwords per account per hour.
+
 A professional, SEO-ready **brownie e-commerce store** with a fully separate **admin dashboard**.
 Cash on Delivery only. User accounts with auto-login, order tracking, and a MySQL
 (Google Cloud SQL) database — with a zero-config local fallback so it runs anywhere.
@@ -27,7 +41,7 @@ Cash on Delivery only. User accounts with auto-login, order tracking, and a MySQ
 - Custom SVG favicon/logo and a generated social share image
 
 ### Admin dashboard (private)
-- Password-protected login; the API is token-guarded
+- Each admin signs in with their own name and password; the owner decides which sections each one sees, and the API enforces it
 - **Analytics**: revenue, orders, brownies sold, customers, avg order value, out-of-stock, in-progress; 14-day sales chart; best-sellers; orders-by-city; status pipeline; low-stock alerts
 - **Orders**: every store order lands here with customer, location & items — advance status (Pending → Confirmed → Baking → Out for Delivery → Delivered) or cancel (auto-restocks). Customers see updates instantly.
 - **Products & stock**: **upload brownie photos** (auto-compressed), edit price/stock, mark out of stock, hide/show, add products, per-product units-sold & revenue

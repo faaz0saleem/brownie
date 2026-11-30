@@ -6,6 +6,10 @@ const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const RS = (n) => CUR + ' ' + Number(n).toLocaleString('en-US');
 let TOKEN = localStorage.getItem('fud_admin_token') || '';
+// Who is signed in: {id, name, owner, perms}. The owner can do everything;
+// staff only what the owner ticked for them. The API enforces the same rules.
+let ME = null;
+const can = (perm) => !!ME && (ME.owner || (perm !== 'owner' && (ME.perms || []).includes(perm)));
 let STATUSES = ['Pending', 'Confirmed', 'Baking', 'Out for Delivery', 'Delivered', 'Cancelled'];
 const ADMIN_RECAPTCHA = (window.FUDGIO_ADMIN && window.FUDGIO_ADMIN.recaptcha) || { enabled: false, siteKey: '' };
 let recaptchaScriptPromise = null;
@@ -61,7 +65,19 @@ async function api(path, opts = {}) {
     headers: { 'Content-Type': 'application/json', 'x-admin-token': TOKEN, ...(opts.headers || {}) }
   });
   if (res.status === 401) { logout(); throw new Error('unauthorized'); }
+  if (res.status === 403) { accessChanged(); throw new Error('forbidden'); }
   return res;
+}
+// A 403 usually means the owner changed this account's sections while it was
+// open. If so, reload to show the new set; otherwise just say no.
+let checkingAccess = false;
+async function accessChanged() {
+  if (checkingAccess) return;
+  checkingAccess = true;
+  const me = await fetchMe();
+  if (me && me !== 'offline' && ME && JSON.stringify(me.perms) !== JSON.stringify(ME.perms)) { location.reload(); return; }
+  toast('Your account is not allowed to do that.');
+  checkingAccess = false;
 }
 
 let toastTimer;
@@ -72,32 +88,82 @@ function toast(msg) {
 }
 
 // ---------- Auth ----------
+// The sign-in page lists the owner and every active admin user; each signs in
+// with their own password. If the list cannot be loaded (an older server), the
+// page falls back to the single owner password, as it worked before.
+async function loadAccounts() {
+  const wrap = document.getElementById('loginWho'), sel = document.getElementById('loginUser');
+  try {
+    const res = await fetch(API_BASE + '/admin/accounts', { credentials: 'include' });
+    const list = res.ok ? await res.json() : null;
+    if (!Array.isArray(list) || !list.length) throw new Error('no accounts');
+    let last = ''; try { last = localStorage.getItem('fud_admin_user') || ''; } catch {}
+    sel.innerHTML = '';
+    list.forEach((a) => sel.appendChild(new Option(a.name, a.id, false, a.id === last)));
+    wrap.hidden = false;
+  } catch { wrap.hidden = true; }
+}
 async function login() {
   const err = document.getElementById('loginErr');
-  const token = document.getElementById('loginToken').value.trim();
+  const password = document.getElementById('loginToken').value;
+  const user = document.getElementById('loginWho').hidden ? 'owner' : document.getElementById('loginUser').value;
   err.textContent = '';
+  if (!password) { err.textContent = 'Please enter your password.'; return; }
   try {
     const recaptchaToken = await getAdminRecaptchaToken('ADMIN_LOGIN');
-    const res = await fetch(API_BASE + '/login', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token, recaptchaToken }) });
-    if (!res.ok) { err.textContent = 'Wrong password. Try again.'; return; }
-    TOKEN = token; localStorage.setItem('fud_admin_token', token); showApp();
+    const body = { user, password, recaptchaToken };
+    if (user === 'owner') body.token = password;   // what an older server reads
+    const res = await fetch(API_BASE + '/login', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) { err.textContent = res.status === 401 ? 'Wrong password. Try again.' : (d.error || 'Could not sign in. Try again.'); return; }
+    TOKEN = d.token || password;
+    localStorage.setItem('fud_admin_token', TOKEN);
+    try { localStorage.setItem('fud_admin_user', user); } catch {}
+    document.getElementById('loginToken').value = '';
+    showApp();
   } catch (e) { err.textContent = e.message || 'Network error.'; }
 }
 function logout() {
   ORDER_ALERTS.stop();
+  if (TOKEN.startsWith('s.')) fetch(API_BASE + '/admin/logout', { method: 'POST', credentials: 'include', headers: { 'x-admin-token': TOKEN } }).catch(() => {});
   localStorage.removeItem('fud_admin_token'); TOKEN = '';
+  // The next person may be allowed different sections, so start from a clean page.
+  if (ME) { ME = null; location.reload(); return; }
   document.getElementById('app').classList.remove('show');
   document.getElementById('loginScreen').style.display = 'grid';
+  loadAccounts();
+}
+/** The signed-in account, null if the token is no longer valid, or 'offline'. */
+async function fetchMe() {
+  try {
+    const res = await fetch(API_BASE + '/admin/me', { credentials: 'include', headers: { 'x-admin-token': TOKEN } });
+    if (res.status === 404) return { id: 'owner', name: 'Owner', owner: true, perms: [] };   // older server: one password, full access
+    if (!res.ok) return null;
+    return (await res.json()).admin || null;
+  } catch { return 'offline'; }
 }
 async function showApp() {
+  const me = await fetchMe();
+  if (me === 'offline') { document.getElementById('loginErr').textContent = 'Could not reach the server. Check your connection and try again.'; return; }
+  if (!me) { logout(); return; }
+  ME = me;
   document.getElementById('loginScreen').style.display = 'none';
   document.getElementById('app').classList.add('show');
+  applyPermissions();
   try { const cfg = await (await api('/config')).json(); STATUSES = cfg.statuses; CUR = cfg.currency; } catch {}
   if (!TOKEN) return;
   ensureQuickBar();
-  ORDER_ALERTS.start();
+  if (can('orders')) ORDER_ALERTS.start();
   refreshAll().catch(() => { if (TOKEN) toast('Could not refresh the admin. Order checks will retry.'); });
-  if (location.hash === '#orders') ORDER_ALERTS.openOrders();
+  if (location.hash === '#orders' && can('orders')) ORDER_ALERTS.openOrders();
+}
+/** Shows only the sections this account may use, and opens the first of them. */
+function applyPermissions() {
+  document.querySelectorAll('.nav-item[data-perm]').forEach((b) => { b.hidden = !can(b.dataset.perm); });
+  document.querySelector('.order-alert-controls').hidden = !can('orders');
+  document.getElementById('signedIn').innerHTML = 'Signed in as <b>' + esc(ME.name) + '</b>' + (ME.owner ? ' · owner' : '');
+  const first = document.querySelector('.nav-item[data-view]:not([hidden])');
+  showView(first ? first.dataset.view : 'none');
 }
 
 // ---------- Nav ----------
@@ -106,20 +172,21 @@ const VIEW_META = {
   orders: ['Orders', 'Manage and track every order'],
   inventory: ['Products & Stock', 'Images, stock levels & product management'],
   customers: ['Customers', 'Your buyers and their locations'],
-  settings: ['Settings', 'Delivery, store availability & more']
+  settings: ['Settings', 'Delivery, store availability & more'],
+  team: ['Admin users', 'Who can sign in here, and what each person can see'],
+  none: ['Welcome', 'Nothing to show yet']
 };
+function showView(view) {
+  document.querySelectorAll('.nav-item[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + view));
+  document.getElementById('viewTitle').textContent = VIEW_META[view][0];
+  document.getElementById('viewSub').textContent = VIEW_META[view][1];
+  if (view === 'settings') loadSettings();
+  if (view === 'team') loadTeam();
+  if (view === 'orders') ORDER_ALERTS.acknowledge();
+}
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.nav-item[data-view]').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    const view = btn.dataset.view;
-    document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
-    document.getElementById('view-' + view).classList.add('active');
-    document.getElementById('viewTitle').textContent = VIEW_META[view][0];
-    document.getElementById('viewSub').textContent = VIEW_META[view][1];
-    if (view === 'settings') loadSettings();
-    if (view === 'orders') ORDER_ALERTS.acknowledge();
-  });
+  btn.addEventListener('click', () => showView(btn.dataset.view));
 });
 
 async function refreshAll() {
@@ -128,6 +195,7 @@ async function refreshAll() {
 
 // ---------- Dashboard ----------
 async function loadDashboard() {
+  if (!can('dashboard')) return;
   const a = await (await api('/analytics')).json();
   const t = a.totals;
   const kpis = [
@@ -203,6 +271,7 @@ const STATUS_CLASS = { Pending: 'b-pending', Confirmed: 'b-confirmed', Baking: '
 const fmtDate = (ts) => new Date(ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 let ORDERS = [];
 async function loadOrders() {
+  if (!can('orders')) return;
   const res = await api('/orders');
   if (!res.ok) throw new Error('Could not load orders'); // never wipe the table on error
   const orders = await res.json();
@@ -251,7 +320,7 @@ function renderOrders() {
           <button class="mini" onclick="printOrder('${esc(o.id)}')" title="Print packing slip">🖨</button>
           <button class="mini" onclick="contactCustomer('${esc(o.id)}','wa')" title="WhatsApp customer">💬</button>
           <button class="mini" onclick="contactCustomer('${esc(o.id)}','call')" title="Call customer">📞</button>
-          <button class="mini danger" onclick="deleteOrder('${esc(o.id)}')">Delete</button>
+          ${can('orders_delete') ? `<button class="mini danger" onclick="deleteOrder('${esc(o.id)}')">Delete</button>` : ''}
         </div>
       </td>
     </tr>`).join('');
@@ -293,6 +362,7 @@ function stockChip(stock) {
   return `<span class="stock-chip sc-in">${stock} in stock</span>`;
 }
 async function loadInventory() {
+  if (!can('products')) return;
   const products = await (await api('/products')).json();
   const grid = document.getElementById('invGrid');
   const addBar = document.getElementById('invAddBar');
@@ -392,6 +462,7 @@ function downscale(dataUrl, maxW) {
 // ---------- Customers ----------
 let CUSTOMERS = [];
 async function loadCustomers() {
+  if (!can('customers')) return;
   CUSTOMERS = await (await api('/users')).json();
   ensureCustomerToolbar();
   renderCustomers();
@@ -403,7 +474,7 @@ function ensureCustomerToolbar() {
   const bar = document.createElement('div');
   bar.id = 'custToolbar'; bar.className = 'order-toolbar';
   bar.innerHTML = `<input id="custSearch" placeholder="🔎 Search name, phone, email or city" oninput="renderCustomers()">
-    <button class="btn-sm btn-toggle" onclick="exportOrders()">⬇ Export orders CSV</button>`;
+    ${can('orders') ? '<button class="btn-sm btn-toggle" onclick="exportOrders()">⬇ Export orders CSV</button>' : ''}`;
   wrap.parentNode.insertBefore(bar, wrap);
 }
 function renderCustomers() {
@@ -432,10 +503,8 @@ function renderCustomers() {
 // ---------- Init ----------
 document.getElementById('loginBtn').addEventListener('click', login);
 document.getElementById('loginToken').addEventListener('keydown', (e) => { if (e.key === 'Enter') login(); });
-if (TOKEN) {
-  fetch(API_BASE + '/analytics', { credentials: 'include', headers: { 'x-admin-token': TOKEN } })
-    .then((r) => { if (r.ok) showApp(); else logout(); }).catch(() => logout());
-}
+loadAccounts();
+if (TOKEN) showApp();
 
 // ---------- Generic modal ----------
 function showModal(html) {
@@ -450,7 +519,7 @@ function closeModal() { const m = document.getElementById('adminModal'); if (m) 
 
 // ---------- Settings ----------
 async function loadSettings() {
-  const el = document.getElementById('settingsBody'); if (!el) return;
+  const el = document.getElementById('settingsBody'); if (!el || !can('settings')) return;
   const s = await (await api('/settings')).json();
   el.innerHTML = `
     <div class="panel" style="max-width:560px">
@@ -638,14 +707,139 @@ function ensureQuickBar(){
   if(document.getElementById('quickBar')) return;
   var top=document.querySelector('.topbar');
   if(!top) return;
+  // Each shortcut needs the same permission as the section it belongs to.
+  var items=[['orders','kitchenList()','👩‍🍳 Kitchen list'],['orders','revenueReport()','💰 Revenue report'],
+    ['orders','bulkAdvance()','✅ Confirm all pending'],['products','restockAll()','📦 Restock all'],
+    ['customers','exportCustomers()','⬇ Export customers'],['settings','editSlogan()','📣 Edit slogan'],
+    ['settings','quickToggleStore()','🏪 Open/Close store']].filter(function(i){ return can(i[0]); });
+  if(!items.length) return;
   var bar=document.createElement('div');
   bar.id='quickBar'; bar.className='order-toolbar'; bar.style.marginBottom='18px';
-  bar.innerHTML='<button class="refresh-btn" onclick="kitchenList()">👩‍🍳 Kitchen list</button>'
-    +'<button class="refresh-btn" onclick="revenueReport()">💰 Revenue report</button>'
-    +'<button class="refresh-btn" onclick="bulkAdvance()">✅ Confirm all pending</button>'
-    +'<button class="refresh-btn" onclick="restockAll()">📦 Restock all</button>'
-    +'<button class="refresh-btn" onclick="exportCustomers()">⬇ Export customers</button>'
-    +'<button class="refresh-btn" onclick="editSlogan()">📣 Edit slogan</button>'
-    +'<button class="refresh-btn" onclick="quickToggleStore()">🏪 Open/Close store</button>';
+  bar.innerHTML=items.map(function(i){ return '<button class="refresh-btn" onclick="'+i[1]+'">'+i[2]+'</button>'; }).join('');
   top.parentNode.insertBefore(bar, top.nextSibling);
+}
+
+/* ================= ADMIN USERS (owner only) ================= */
+// The owner adds people here. Each one appears in the sign-in list, signs in
+// with their own password and sees only the sections ticked for them.
+let TEAM = { owner: null, users: [], permissions: {} };
+async function loadTeam() {
+  const el = document.getElementById('teamBody'); if (!el || !can('owner')) return;
+  const res = await api('/admin/users');
+  if (!res.ok) { el.innerHTML = '<div class="panel muted">Could not load the admin users. Try Refresh.</div>'; return; }
+  TEAM = await res.json();
+  renderTeam();
+}
+function permBoxes(name, chosen) {
+  return '<div class="perm-grid">' + Object.entries(TEAM.permissions).map(([key, label]) =>
+    `<label class="perm"><input type="checkbox" name="${name}" value="${esc(key)}" ${chosen.includes(key) ? 'checked' : ''} onchange="permLink(this)"><span>${esc(label)}</span></label>`).join('') + '</div>';
+}
+// "Delete orders" means nothing without "Orders", so the two move together.
+function permLink(box) {
+  const find = (key) => document.querySelector(`input[name="${box.name}"][value="${key}"]`);
+  if (box.value === 'orders_delete' && box.checked && find('orders')) find('orders').checked = true;
+  if (box.value === 'orders' && !box.checked && find('orders_delete')) find('orders_delete').checked = false;
+}
+const checkedPerms = (name) => Array.from(document.querySelectorAll(`input[name="${name}"]:checked`)).map((b) => b.value);
+function permChips(perms) {
+  if (!perms.length) return '<span class="muted">Nothing yet</span>';
+  return '<div class="perm-chips">' + perms.map((k) => `<span class="perm-chip">${esc((TEAM.permissions[k] || k).split(' — ')[0])}</span>`).join('') + '</div>';
+}
+function renderTeam() {
+  const el = document.getElementById('teamBody');
+  const rows = TEAM.users.map((u) => `
+    <tr class="${u.active ? '' : 'is-off'}">
+      <td><b>${esc(u.name)}</b>${u.active ? '' : ' <span class="badge b-cancelled">Turned off</span>'}</td>
+      <td>${permChips(u.perms)}</td>
+      <td class="muted last-seen" style="white-space:nowrap">${u.lastLoginAt ? fmtDate(u.lastLoginAt) : 'Never'}</td>
+      <td style="white-space:nowrap">
+        <button class="mini" onclick="editAdminUser('${esc(u.id)}')">Edit</button>
+        <button class="mini" onclick="toggleAdminUser('${esc(u.id)}')">${u.active ? 'Turn off' : 'Turn on'}</button>
+        <button class="mini danger" onclick="deleteAdminUser('${esc(u.id)}')">Delete</button>
+      </td>
+    </tr>`).join('');
+  el.innerHTML = `
+    <div class="panel">
+      <h3>🔑 Admin users</h3>
+      <div class="panel-sub">Everyone here appears in the “Who are you?” list on the sign-in page. Each person signs in with their own password and sees only the sections you tick for them.</div>
+      <div class="table-wrap"><table class="team-table">
+        <thead><tr><th>Name</th><th>Can see</th><th>Last sign-in</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><b>${esc(TEAM.owner.name)}</b> <span class="badge b-delivered">Owner</span></td>
+            <td><span class="muted">Everything, including this page. Signs in with the main admin password.</span></td>
+            <td class="muted last-seen">—</td><td><button class="mini" onclick="renameOwner()">Rename</button></td></tr>
+          ${rows || '<tr><td colspan="4" class="muted">No one else yet. Add someone below.</td></tr>'}
+        </tbody>
+      </table></div>
+    </div>
+    <div class="panel" style="max-width:700px">
+      <h3>➕ Add an admin</h3>
+      <div class="panel-sub">Choose their name, set a password and tick what they may see. Give them the password yourself; it is not sent anywhere.</div>
+      <div class="inv-row"><label style="width:110px" for="nuName">Name</label><input id="nuName" maxlength="60" placeholder="e.g. Ali" autocomplete="off"></div>
+      <div class="inv-row"><label style="width:110px" for="nuPass">Password</label><input id="nuPass" autocomplete="new-password" placeholder="At least 8 characters">
+        <button class="mini" type="button" onclick="suggestPassword('nuPass')">Make one</button></div>
+      <div class="field-label">They can see</div>
+      ${permBoxes('nuPerm', [])}
+      <div class="login-err" id="nuErr"></div>
+      <button class="btn-sm btn-save" style="max-width:200px" onclick="addAdminUser()">➕ Add admin</button>
+    </div>`;
+}
+// A readable random password (no 0/O or 1/l to misread when passing it on).
+function suggestPassword(id) {
+  const abc = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  document.getElementById(id).value = Array.from(bytes, (b) => abc[b % abc.length]).join('');
+}
+async function addAdminUser() {
+  const err = document.getElementById('nuErr'); err.textContent = '';
+  const body = { name: document.getElementById('nuName').value, password: document.getElementById('nuPass').value, perms: checkedPerms('nuPerm') };
+  if (!body.perms.length && !confirm('You have not ticked anything, so they will see nothing yet. Add them anyway?')) return;
+  const res = await api('/admin/users', { method: 'POST', body: JSON.stringify(body) });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) { err.textContent = d.error || 'Could not add that admin.'; return; }
+  toast(d.name + ' can now sign in ✓'); loadTeam();
+}
+function editAdminUser(id) {
+  const u = TEAM.users.find((x) => x.id === id); if (!u) return;
+  showModal(`<h3 style="font-size:1.3rem;margin-bottom:14px">Edit ${esc(u.name)}</h3>
+    <div class="inv-row"><label style="width:110px" for="euName">Name</label><input id="euName" maxlength="60" value="${esc(u.name)}"></div>
+    <div class="inv-row"><label style="width:110px" for="euPass">New password</label><input id="euPass" autocomplete="new-password" placeholder="Optional">
+      <button class="mini" type="button" onclick="suggestPassword('euPass')">Make one</button></div>
+    <div class="field-label">They can see</div>
+    ${permBoxes('euPerm', u.perms)}
+    <p class="muted" style="font-size:.8rem">Changes apply straight away. A new password signs them out on every device.</p>
+    <div class="login-err" id="euErr"></div>
+    <button class="btn-sm btn-save" style="max-width:180px" onclick="saveAdminUser('${esc(u.id)}')">💾 Save</button>`);
+}
+async function saveAdminUser(id) {
+  const body = { name: document.getElementById('euName').value, perms: checkedPerms('euPerm') };
+  const pass = document.getElementById('euPass').value; if (pass) body.password = pass;
+  const res = await api('/admin/users/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body) });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) { document.getElementById('euErr').textContent = d.error || 'Could not save.'; return; }
+  closeModal(); toast('Saved ✓'); loadTeam();
+}
+async function toggleAdminUser(id) {
+  const u = TEAM.users.find((x) => x.id === id); if (!u) return;
+  if (u.active && !confirm(`Turn off ${u.name}? They are signed out at once and leave the sign-in list until you turn them back on.`)) return;
+  const res = await api('/admin/users/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ active: !u.active }) });
+  toast(res.ok ? (u.active ? u.name + ' turned off' : u.name + ' turned on') : 'Could not change that');
+  loadTeam();
+}
+async function deleteAdminUser(id) {
+  const u = TEAM.users.find((x) => x.id === id); if (!u) return;
+  if (!confirm(`Delete ${u.name}? They can no longer sign in. Orders and everything else they worked on stay as they are.`)) return;
+  const res = await api('/admin/users/' + encodeURIComponent(id), { method: 'DELETE' });
+  toast(res.ok ? u.name + ' deleted' : 'Delete failed');
+  loadTeam();
+}
+async function renameOwner() {
+  const name = prompt('Your name in the sign-in list:', TEAM.owner.name);
+  if (name === null) return;
+  const res = await api('/admin/owner', { method: 'PATCH', body: JSON.stringify({ name }) });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) { toast(d.error || 'Could not rename'); return; }
+  ME.name = d.name;
+  document.getElementById('signedIn').innerHTML = 'Signed in as <b>' + esc(ME.name) + '</b> · owner';
+  toast('Renamed ✓'); loadTeam();
 }

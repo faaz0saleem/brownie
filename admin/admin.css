@@ -205,3 +205,31 @@ select.status-select:focus { outline: none; border-color: var(--brand); }
 .admin-modal .am-inner{position:relative;width:min(560px,100%);max-height:90vh;overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:26px;box-shadow:0 30px 60px -20px rgba(0,0,0,.6)}
 .admin-modal .am-close{position:absolute;top:12px;right:16px;background:none;border:none;color:var(--dim);font-size:1.6rem;cursor:pointer}
 .admin-modal table td{padding:6px 0;border:none}
+
+/* ===== Admin users: sign-in list and permissions ===== */
+[hidden] { display: none !important; }
+.login-who { text-align: left; margin-bottom: 12px; }
+.login-who label { display: block; font-size: .78rem; color: var(--dim); font-weight: 600; margin-bottom: 6px; }
+.login-card select { width: 100%; padding: 13px 15px; border-radius: 11px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); font-size: 1rem; font-family: inherit; cursor: pointer; }
+.login-card select:focus { outline: none; border-color: var(--brand); }
+.login-card select option { background: var(--panel); color: var(--text); }
+.signed-in { color: var(--dim); font-size: .8rem; padding: 0 14px 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.signed-in b { color: var(--text); }
+.field-label { font-size: .78rem; color: var(--dim); font-weight: 600; margin: 6px 0 8px; }
+.perm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.perm { display: flex; gap: 10px; align-items: flex-start; background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; font-size: .86rem; line-height: 1.35; }
+.perm input { margin-top: 2px; width: 16px; height: 16px; flex: none; accent-color: var(--brand); }
+.perm:has(input:checked) { border-color: var(--brand); }
+.perm-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.perm-chip { font-size: .74rem; font-weight: 700; background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px; white-space: nowrap; }
+tr.is-off td { opacity: .6; }
+.inv-row input { min-width: 0; }
+.inv-row .mini { flex: none; }
+/* On a phone each admin becomes a small card instead of a squeezed table row. */
+@media (max-width: 720px) {
+  .team-table thead { display: none; }
+  .team-table tr { display: grid; gap: 8px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .team-table td { border: none; padding: 0; white-space: normal !important; }
+  .team-table td.last-seen::before { content: 'Last sign-in: '; }
+  .team-table td:empty { display: none; }
+}

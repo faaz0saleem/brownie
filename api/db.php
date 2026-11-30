@@ -142,6 +142,12 @@ function db_init(PDO $pdo, string $driver): void {
   $pdo->exec("CREATE TABLE IF NOT EXISTS rate_hits (
     id VARCHAR(40) PRIMARY KEY, bucket VARCHAR(80), ip VARCHAR(64), created_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS counters (name VARCHAR(40) PRIMARY KEY, value BIGINT)");
+  // Admin staff accounts and their sign-ins (see "admin accounts" below).
+  $pdo->exec("CREATE TABLE IF NOT EXISTS admin_users (
+    id VARCHAR(40) PRIMARY KEY, name VARCHAR(80), password_hash VARCHAR(255), perms TEXT,
+    active INT DEFAULT 1, created_at BIGINT, last_login_at BIGINT)");
+  $pdo->exec("CREATE TABLE IF NOT EXISTS admin_sessions (
+    id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(40), fp VARCHAR(64), created_at BIGINT, expires_at BIGINT)");
   $pdo->exec("INSERT " . ($driver === 'mysql' ? 'IGNORE ' : 'OR IGNORE ') .
              "INTO counters (name, value) VALUES ('orderSeq', 1000)");
 
@@ -640,6 +646,175 @@ function settings_set(array $patch): array {
   else db()->prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('store',?)")->execute([$v]);
   return $cur;
 }
+/* ---------------- admin accounts ----------------
+   The owner signs in with ADMIN_TOKEN and can do everything, including adding
+   staff. Each staff account has its own password and a list of the admin
+   sections it may use. The API checks that list on every request, so hiding a
+   section in the dashboard is not what protects it.
+
+   Signing in hands out a session token; only its hash is stored. Each session
+   also stores a fingerprint of the password it was opened with, so changing a
+   staff password — or rotating ADMIN_TOKEN — signs that person out everywhere. */
+
+const ADMIN_SESSION_MS = 30 * 86400000;
+
+/** The sections an owner can grant, in the order the dashboard lists them. */
+function admin_perms(): array {
+  return [
+    'dashboard'     => 'Dashboard — sales and visitor numbers',
+    'orders'        => 'Orders — see them, change status, export',
+    'orders_delete' => 'Delete orders',
+    'products'      => 'Products & stock',
+    'customers'     => 'Customers',
+    'settings'      => 'Store settings — delivery fee, open/closed, slogan',
+  ];
+}
+function admin_clean_perms($perms): array {
+  $want = is_array($perms) ? $perms : [];
+  $out = array_values(array_filter(array_keys(admin_perms()), fn($k) => in_array($k, $want, true)));
+  // Deleting orders means nothing without seeing them.
+  if (in_array('orders_delete', $out, true) && !in_array('orders', $out, true)) $out = array_values(array_diff($out, ['orders_delete']));
+  return $out;
+}
+function admin_can(array $a, string $perm): bool {
+  if (!empty($a['owner'])) return true;
+  return $perm !== 'owner' && in_array($perm, $a['perms'] ?? [], true);
+}
+
+function admin_owner_name(): string {
+  try {
+    db()->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
+    $v = db()->query("SELECT v FROM settings WHERE k='adminOwner'")->fetchColumn();
+    if (is_string($v) && trim($v) !== '') return $v;
+  } catch (Throwable $e) {}
+  return 'Owner';
+}
+function admin_owner(): array {
+  return ['id'=>'owner', 'name'=>admin_owner_name(), 'owner'=>true, 'perms'=>array_keys(admin_perms()), 'active'=>true];
+}
+function map_admin(array $r): array {
+  return ['id'=>$r['id'], 'name'=>$r['name'], 'owner'=>false, 'perms'=>admin_clean_perms(jdec($r['perms'])),
+    'active'=>(bool)$r['active'], 'createdAt'=>(int)$r['created_at'],
+    'lastLoginAt'=>$r['last_login_at'] !== null ? (int)$r['last_login_at'] : null];
+}
+function admin_user_row(string $id): ?array {
+  $st = db()->prepare("SELECT * FROM admin_users WHERE id=? LIMIT 1");
+  $st->execute([$id]);
+  return $st->fetch() ?: null;
+}
+function admin_users_all(): array {
+  return array_map('map_admin', db()->query("SELECT * FROM admin_users ORDER BY created_at ASC")->fetchAll());
+}
+/** Who appears in the sign-in list: the owner first, then active staff. Names only. */
+function admin_accounts(): array {
+  $list = [['id'=>'owner', 'name'=>admin_owner_name()]];
+  foreach (db()->query("SELECT id, name FROM admin_users WHERE active=1 ORDER BY name ASC")->fetchAll() as $r)
+    $list[] = ['id'=>$r['id'], 'name'=>$r['name']];
+  return $list;
+}
+
+function admin_lower(string $s): string { return function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : strtolower($s); }
+/** A clean display name, or an error if it is empty, too long or already in the list. */
+function admin_name_check($name, string $exceptId = ''): array {
+  $name = trim((string) preg_replace('/\s+/u', ' ', (string)$name));
+  if ($name === '') return ['error'=>'Please enter a name.'];
+  if (strlen($name) > 120 || (function_exists('mb_strlen') && mb_strlen($name, 'UTF-8') > 60)) return ['error'=>'That name is too long (60 characters at most).'];
+  $key = admin_lower($name);
+  if ($exceptId !== 'owner' && admin_lower(admin_owner_name()) === $key) return ['error'=>'That name is already in the list.'];
+  foreach (db()->query("SELECT id, name FROM admin_users")->fetchAll() as $r)
+    if ($r['id'] !== $exceptId && admin_lower((string)$r['name']) === $key) return ['error'=>'That name is already in the list.'];
+  return ['name'=>$name];
+}
+function admin_password_check($pass): ?string {
+  if (!is_string($pass) || strlen($pass) < 8) return 'Passwords need at least 8 characters.';
+  if (strlen($pass) > 200) return 'That password is too long.';
+  return null;
+}
+
+function admin_user_create(array $d): array {
+  $n = admin_name_check($d['name'] ?? '');
+  if (isset($n['error'])) return $n;
+  if ($e = admin_password_check($d['password'] ?? '')) return ['error'=>$e];
+  $id = gen_id();
+  db()->prepare("INSERT INTO admin_users (id, name, password_hash, perms, active, created_at) VALUES (?,?,?,?,1,?)")
+    ->execute([$id, $n['name'], password_hash($d['password'], PASSWORD_BCRYPT), json_encode(admin_clean_perms($d['perms'] ?? [])), now_ms()]);
+  return ['user'=>map_admin(admin_user_row($id))];
+}
+function admin_user_update(string $id, array $d): array {
+  $r = admin_user_row($id);
+  if (!$r) return ['error'=>'Not found'];
+  $name = $r['name']; $hash = $r['password_hash']; $perms = jdec($r['perms']); $active = (int)$r['active'];
+  if (array_key_exists('name', $d)) { $n = admin_name_check($d['name'], $id); if (isset($n['error'])) return $n; $name = $n['name']; }
+  if (isset($d['password']) && $d['password'] !== '') {
+    if ($e = admin_password_check($d['password'])) return ['error'=>$e];
+    $hash = password_hash($d['password'], PASSWORD_BCRYPT);
+  }
+  if (array_key_exists('perms', $d)) $perms = admin_clean_perms($d['perms']);
+  if (array_key_exists('active', $d)) $active = $d['active'] ? 1 : 0;
+  db()->prepare("UPDATE admin_users SET name=?, password_hash=?, perms=?, active=? WHERE id=?")
+    ->execute([$name, $hash, json_encode(admin_clean_perms($perms)), $active, $id]);
+  if (!$active) db()->prepare("DELETE FROM admin_sessions WHERE user_id=?")->execute([$id]);
+  return ['user'=>map_admin(admin_user_row($id))];
+}
+function admin_user_delete(string $id): bool {
+  db()->prepare("DELETE FROM admin_sessions WHERE user_id=?")->execute([$id]);
+  $st = db()->prepare("DELETE FROM admin_users WHERE id=?");
+  $st->execute([$id]);
+  return $st->rowCount() > 0;
+}
+function admin_owner_rename($name): array {
+  $n = admin_name_check($name, 'owner');
+  if (isset($n['error'])) return $n;
+  $driver = db_driver();
+  db()->exec("CREATE TABLE IF NOT EXISTS settings (k VARCHAR(40) PRIMARY KEY, v TEXT)");
+  if ($driver === 'mysql') db()->prepare("INSERT INTO settings (k,v) VALUES ('adminOwner',?) ON DUPLICATE KEY UPDATE v=?")->execute([$n['name'], $n['name']]);
+  else db()->prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('adminOwner',?)")->execute([$n['name']]);
+  return ['user'=>admin_owner()];
+}
+
+/** What a session is tied to: the owner password, or a staff password hash. */
+function admin_fingerprint(string $secret): string { return hash('sha256', 'fudgio-admin|' . $secret); }
+
+/** Checks a password for 'owner' or a staff id. Returns the account, or null. */
+function admin_check_password(string $who, string $password): ?array {
+  if ($who === 'owner') return hash_equals(cfg()['adminToken'], $password) ? admin_owner() : null;
+  $r = admin_user_row($who);
+  if (!$r || !(int)$r['active'] || !password_verify($password, (string)$r['password_hash'])) return null;
+  db()->prepare("UPDATE admin_users SET last_login_at=? WHERE id=?")->execute([now_ms(), $who]);
+  return map_admin($r);
+}
+function admin_session_start(array $a): string {
+  $token = 's.' . bin2hex(random_bytes(32));
+  $fp = $a['owner'] ? admin_fingerprint(cfg()['adminToken']) : admin_fingerprint((string)admin_user_row($a['id'])['password_hash']);
+  db()->prepare("DELETE FROM admin_sessions WHERE expires_at < ?")->execute([now_ms()]);
+  db()->prepare("INSERT INTO admin_sessions (id, user_id, fp, created_at, expires_at) VALUES (?,?,?,?,?)")
+    ->execute([hash('sha256', $token), $a['id'], $fp, now_ms(), now_ms() + ADMIN_SESSION_MS]);
+  return $token;
+}
+function admin_session_end(string $token): void {
+  db()->prepare("DELETE FROM admin_sessions WHERE id=?")->execute([hash('sha256', $token)]);
+}
+/**
+ * The account behind an x-admin-token value: a session token from signing in,
+ * or the owner password itself (how the dashboard signed in before there were
+ * staff accounts, so a browser already signed in keeps working).
+ */
+function admin_from_token(string $token): ?array {
+  if ($token === '') return null;
+  if (str_starts_with($token, 's.')) {
+    $st = db()->prepare("SELECT user_id, fp FROM admin_sessions WHERE id=? AND expires_at > ? LIMIT 1");
+    $st->execute([hash('sha256', $token), now_ms()]);
+    $s = $st->fetch();
+    if (!$s) return null;
+    if ($s['user_id'] === 'owner')
+      return hash_equals(admin_fingerprint(cfg()['adminToken']), (string)$s['fp']) ? admin_owner() : null;
+    $r = admin_user_row((string)$s['user_id']);
+    if (!$r || !(int)$r['active'] || !hash_equals(admin_fingerprint((string)$r['password_hash']), (string)$s['fp'])) return null;
+    return map_admin($r);
+  }
+  return hash_equals(cfg()['adminToken'], $token) ? admin_owner() : null;
+}
+
 function orders_csv(): string {
   $rows = orders_all();
   $out = "Order,Date,Name,Phone,Email,City,Address,Items,Total,Payment,Status\n";
