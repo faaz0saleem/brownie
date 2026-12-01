@@ -173,7 +173,7 @@ function db_connect_pgsql(string $url): PDO {
    any real work. Now it runs once per DB_VERSION: a single cheap read tells
    every later request the database is already set up. Bump DB_VERSION whenever
    db_setup() changes what it creates. */
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 
 function db_init(PDO $pdo, string $driver): void {
   if (db_version($pdo) >= DB_VERSION) return;
@@ -280,6 +280,10 @@ function db_setup(PDO $pdo, string $driver): void {
     reset_hash VARCHAR(64), reset_expires BIGINT, created_at BIGINT, last_login_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS creator_payouts (
     id VARCHAR(40) PRIMARY KEY, creator_id VARCHAR(40), amount INT, note VARCHAR(200), created_at BIGINT)");
+  // Messages sent from the contact page (also emailed to the owner).
+  $pdo->exec("CREATE TABLE IF NOT EXISTS messages (
+    id VARCHAR(40) PRIMARY KEY, name VARCHAR(120), email VARCHAR(191), phone VARCHAR(40), topic VARCHAR(40),
+    body TEXT, handled INT DEFAULT 0, created_at BIGINT)");
   // Admin staff accounts and their sign-ins (see "admin accounts" below).
   $pdo->exec("CREATE TABLE IF NOT EXISTS admin_users (
     id VARCHAR(40) PRIMARY KEY, name VARCHAR(80), password_hash VARCHAR(255), perms TEXT,
@@ -319,6 +323,7 @@ function db_setup(PDO $pdo, string $driver): void {
   db_index($pdo, 'idx_orders_creator', 'orders', 'creator_id', false, $driver);
   db_index($pdo, 'idx_orders_coupon', 'orders', 'coupon_code', false, $driver);
   db_index($pdo, 'idx_payouts_creator', 'creator_payouts', 'creator_id', false, $driver);
+  db_index($pdo, 'idx_messages_time', 'messages', 'created_at', false, $driver);
 
   $count = (int) $pdo->query("SELECT COUNT(*) AS c FROM products")->fetch()['c'];
   if ($count === 0) db_seed($pdo);
@@ -1562,6 +1567,9 @@ function record_visit(string $page, string $visitor, string $ip, string $ref, st
     $st = db()->prepare("INSERT INTO visits (id,visitor,page,ip,referrer,ua,created_at) VALUES (?,?,?,?,?,?,?)");
     $st->execute([gen_id(), clean_text($visitor,40), $page, substr($ip,0,64),
                   clean_text($ref,255), clean_text($ua,255), now_ms()]);
+    // The address is only needed for the flood guard; after a month the visit
+    // keeps counting but no longer says where it came from.
+    if (mt_rand(1, 500) === 1) db()->prepare("UPDATE visits SET ip=NULL WHERE created_at < ? AND ip IS NOT NULL")->execute([now_ms() - 30 * 86400000]);
   } catch (Throwable $e) { /* never break the page over analytics */ }
 }
 /**

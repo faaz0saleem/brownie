@@ -6,11 +6,27 @@ Open the admin dashboard, sign in, and select **Enable order alerts**. Allow bro
 
 **Keep the admin tab open and signed in.** Background tabs and phone browsers may pause checks; these are not SMS or closed-browser push alerts. After reopening the page, tap **Test sound** to unlock audio again. No paid service, phone number, API key or SMS subscription is needed. Notification previews do not include customer contact details. Run `npm run test:alerts` for the alert tests.
 
+## Discount codes
+
+Admin → **Discount codes** makes codes that take a percentage or a fixed amount off the brownies, or make delivery free. Each code can have a minimum order, a total number of uses, one use per customer (matched by phone number) and a last day. Customers type the code in the cart or at checkout, or open its 🔗 link (`fudgio.com/?code=CODE`) and it applies itself. The server checks the code again when the order is placed, so a code that ran out a second ago cannot be used, and a cancelled order gives its use back. Orders, the CSV export and the owner's order email show the code and the discount.
+
+## Creators (referral program)
+
+Anyone can join at **fudgio.com/creators**. Signing up gives them their own code and link (`fudgio.com/?ref=CODE`): their audience gets **5% off** and they earn **10% of each order** placed with it (the brownies after the discount, not the delivery fee). Their dashboard shows link visits, orders (without customer details), pending and earned commission, payouts and their payout details. Commission only counts once an order is **Delivered**; cancelled orders earn nothing. A creator cannot use their own code.
+
+Admin → **Creators** lists every creator with their sales and what you owe them. **Edit deal** changes one creator's discount, commission, code or status; **Program settings** changes the deal for new sign-ups (or, with *Save and apply to every creator*, for everyone), whether new creators need your approval, and the minimum payout. Whenever a creator's deal changes they are emailed and see a **pop-up on their dashboard** listing what changed, with your optional message, until they press *Got it*. Orders already placed keep the commission they were placed at. **Pay** records a payout (and emails them); **View** shows their orders and payouts. Pausing a creator stops their code at once.
+
+Both pages need the **Discount codes & creators** permission for staff.
+
+## Contact messages
+
+The contact form saves each message in the admin (**Messages**, with a count of ones waiting for a reply) and emails it to `ORDER_NOTIFY_TO`. If the server cannot take it, the visitor is offered a direct email link instead.
+
 ## Admin users and permissions
 
 The main admin password (`ADMIN_TOKEN`) is the **owner** account and can do everything. To give other people access, sign in as the owner and open **Admin users**:
 
-1. Type their name, set a password (at least 8 characters, or press **Make one**) and tick what they may see: Dashboard, Orders, Delete orders, Products & stock, Customers, Store settings.
+1. Type their name, set a password (at least 8 characters, or press **Make one**) and tick what they may see: Dashboard, Orders, Delete orders, Products & stock, Customers (and contact messages), Discount codes & creators, Store settings.
 2. Tell them their password yourself. Nothing is emailed.
 
 On `admin.fudgio.com` everyone picks their name from the **Who are you?** list, enters their own password and sees only the sections ticked for them. The server checks the same permissions on every request, so a hidden section cannot be reached by calling the API directly. Only the owner can add, edit, turn off or delete admins, or rename the owner entry in the list.

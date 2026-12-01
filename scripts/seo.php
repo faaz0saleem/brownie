@@ -136,10 +136,25 @@ function pages(): array {
       'index' => true,
       'priority' => '0.5',
     ],
+    'privacy.html' => [
+      'url'   => '/privacy',
+      'title' => 'Privacy Policy | Fudgio',
+      'desc'  => 'What Fudgio collects when you order brownies, message us or join Fudgio Creators, and what we do with it.',
+      'index' => true,
+      'priority' => '0.2',
+    ],
+    'terms.html' => [
+      'url'   => '/terms',
+      'title' => 'Terms of Service | Fudgio',
+      'desc'  => 'The terms for ordering from Fudgio: Cash on Delivery, delivery in Lahore, cancellations, discount codes and allergens.',
+      'index' => true,
+      'priority' => '0.2',
+    ],
     // Utility pages: useful to customers, not search results.
     'cart.html'     => ['url' => '/cart',     'title' => 'Your Cart | Fudgio',            'desc' => 'Review the brownies in your Fudgio cart before checking out.',                       'index' => false],
     'checkout.html' => ['url' => '/checkout', 'title' => 'Checkout | Fudgio',             'desc' => 'Enter your delivery details and place your Fudgio order. Cash on Delivery.',        'index' => false],
     'track.html'    => ['url' => '/track',    'title' => 'Track Your Order | Fudgio',     'desc' => 'Track your Fudgio brownie order with your tracking number and phone number.',      'index' => false],
+    '404.html'      => ['url' => '/404',      'title' => 'Page Not Found | Fudgio',      'desc' => 'This page could not be found. Browse the Fudgio brownie menu instead.',             'index' => false],
     'product.html'  => ['url' => '/menu',     'title' => 'Our Brownies | Fudgio',         'desc' => 'Choose a Fudgio brownie, pick your box size and quantity.',                        'index' => false],
   ];
   foreach (BROWNIES as $b) {

@@ -179,6 +179,14 @@ DB_PASSWORD=<the database password>
 Check it took effect at `https://fudgio.com/api/health` — `driver` should read
 `mysql` instead of `sqlite`.
 
+### New tables are added by themselves
+
+Discount codes, creators, payouts and contact messages each have their own
+table. They are created automatically the first time the site runs after a
+deploy (on SQLite, MySQL and Supabase alike); nothing to run by hand. Creator
+sign-up emails, payout emails and contact messages use the same mail settings
+as the order alerts, and go to `ORDER_NOTIFY_TO`.
+
 ### Is the database running?
 
 Open **`https://fudgio.com/api/health`**:
@@ -441,12 +449,13 @@ The app is **functionally complete**. These are the real-world steps before publ
 - [ ] **Test a full real order** end-to-end (place → see in admin → advance status → customer tracks it).
 - [ ] **Backups** — schedule Cloud SQL automated backups.
 - [ ] **Google Business + Analytics** — verify the site in Google Search Console, add analytics, submit `sitemap.xml`.
-- [ ] **Legal** — review the Privacy Policy & Terms (templates are included) for your jurisdiction.
-- [ ] **Rate-limiting / anti-spam** on order and auth endpoints (e.g. `express-rate-limit`) to prevent abuse.
+- [ ] **Legal** — `/privacy` and `/terms` are plain-language pages describing what the site really does. Have them checked for your situation; edit `privacy.html` / `terms.html` (and the creator terms on `creators.html`).
+- [x] **Rate-limiting / anti-spam** — built in on orders, sign-ins, codes, creator sign-up and the contact form.
 - [ ] **A real business email** (faaz.saleem@fudgio.com) and phone/WhatsApp number customers can reach.
 
 ### Nice-to-have (post-launch)
-- [ ] Discount / promo codes, minimum-order rules per area.
+- [x] Discount / promo codes — Admin → Discount codes. Creator referral codes — Admin → Creators (see README).
+- [ ] Minimum-order rules per area.
 - [ ] Delivery time-slot selection at checkout.
 - [ ] Admin export of orders to CSV; sales reports by date range.
 - [ ] Product reviews/ratings; “bestseller” automation.

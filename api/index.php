@@ -481,6 +481,24 @@ try {
   }
   if ($path==='my/orders'){ $u=current_user(); if(!$u) err('Not signed in.',401); out(array_map('order_public', orders_all($u['id']))); }
 
+  // ---- contact page ----
+  if ($path==='contact' && $method==='POST') {
+    $b = body(16384);
+    if (!empty($b['website'])) out(['ok'=>true]);   // a hidden field only bots fill in
+    throttle('contact', 6, 3600000);
+    $r = message_create($b);
+    isset($r['error']) ? err($r['error']) : out($r);
+  }
+  // ---- admin: contact messages ----
+  if ($seg[0]==='messages') {
+    require_admin('customers');
+    $mid = $seg[1] ?? '';
+    if ($mid==='' && $method==='GET') out(messages_all());
+    if ($mid!=='' && $method==='PATCH') { message_set_handled($mid, !empty(body()['handled'])) ? out(['ok'=>true]) : err('Not found',404); }
+    if ($mid!=='' && $method==='DELETE') { message_delete($mid) ? out(['ok'=>true]) : err('Not found',404); }
+    err('Not found',404);
+  }
+
   // ---- discount codes (public preview; the order is what really checks) ----
   if ($path==='coupon/check' && $method==='POST') {
     throttle('coupon', 40, 900000);   // stops anyone guessing codes by the thousand

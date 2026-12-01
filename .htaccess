@@ -53,6 +53,10 @@ RewriteRule ^(.+?)/?$ $1.html [L]
 
 DirectoryIndex index.html index.php
 
+# A page that does not exist gets the shop's own "not found" page (still a 404,
+# so search engines drop the address) instead of the host's bare error.
+ErrorDocument 404 /404.html
+
 # --- Protect sensitive files ---
 <FilesMatch "(^\.env|^\.|\.(git|md|lock|sqlite|db|ini|log|bak|sql|yml|yaml)$|package(-lock)?\.json$)">
   Require all denied

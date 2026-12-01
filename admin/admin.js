@@ -211,6 +211,7 @@ function showView(view) {
   if (view === 'orders') ORDER_ALERTS.acknowledge();
   if (view === 'codes' && typeof loadCodes === 'function') loadCodes();
   if (view === 'creators' && typeof loadCreators === 'function') loadCreators();
+  if (view === 'messages' && typeof loadMessages === 'function') loadMessages();
 }
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => showView(btn.dataset.view));
@@ -219,6 +220,7 @@ document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
 async function refreshAll() {
   const open = document.querySelector('.view.active')?.id || '';
   const extra = open === 'view-codes' ? [loadCodes()] : open === 'view-creators' ? [loadCreators()] : [];
+  if (typeof loadMessages === 'function') extra.push(loadMessages());   // also keeps the unread count fresh
   await Promise.all([loadDashboard(), loadOrders(), loadInventory(), loadCustomers(), ...extra]);
 }
 

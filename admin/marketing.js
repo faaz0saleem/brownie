@@ -9,6 +9,7 @@
 
 VIEW_META.codes = ['Discount codes', 'Create codes, set their rules and see what each one brings in'];
 VIEW_META.creators = ['Creators', 'Your referral program: codes, deals, orders and payouts per creator'];
+VIEW_META.messages = ['Messages', 'What people sent from the contact page'];
 
 const SITE_URL = API_BASE.replace(/\/api$/, '') || location.origin;
 const dateIn = (ms) => { if (!ms) return ''; const d = new Date(ms); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
@@ -359,4 +360,48 @@ async function submitCreator() {
   const d = await jsonOf(res);
   if (!res.ok) { document.getElementById('acErr').textContent = d.error || 'Could not add them.'; return; }
   closeModal(); toast(d.name + ' added with code ' + d.code + ' ✓'); loadCreators();
+}
+
+/* ---------------- Contact-page messages ---------------- */
+let MESSAGES = [];
+async function loadMessages() {
+  if (!can('customers')) return;
+  const res = await api('/messages');
+  if (!res.ok) return;
+  MESSAGES = await res.json();
+  const open = MESSAGES.filter((m) => !m.handled).length, badge = document.getElementById('msgCount');
+  if (badge) { badge.textContent = open; badge.hidden = !open; }
+  if (document.getElementById('view-messages')?.classList.contains('active')) renderMessages();
+}
+function renderMessages() {
+  const el = document.getElementById('messagesBody');
+  const show = document.getElementById('msgShow')?.value || 'open';
+  const list = MESSAGES.filter((m) => show === 'all' || !m.handled);
+  const card = (m) => {
+    const wa = (m.phone || '').replace(/\D/g, '').replace(/^0/, '92');
+    return `<div class="msg-card ${m.handled ? 'is-done' : ''}">
+      <div class="msg-top"><div><b>${esc(m.name)}</b> <span class="badge b-confirmed">${esc(m.topic || '')}</span>${m.handled ? ' <span class="badge b-delivered">Done</span>' : ''}</div><span class="muted">${fmtDate(m.createdAt)}</span></div>
+      <div class="msg-body">${esc(m.body)}</div>
+      <div class="msg-actions">
+        <a class="mini" href="mailto:${esc(m.email)}?subject=${encodeURIComponent('Re: your message to Fudgio')}">✉️ ${esc(m.email)}</a>
+        ${m.phone ? `<a class="mini" href="tel:${esc(m.phone)}">📞 ${esc(m.phone)}</a>${wa.length >= 11 ? `<a class="mini" target="_blank" rel="noopener" href="https://wa.me/${wa}">💬 WhatsApp</a>` : ''}` : ''}
+        <button class="mini" onclick="markMessage('${esc(m.id)}', ${!m.handled})">${m.handled ? 'Mark as not done' : '✓ Mark as done'}</button>
+        <button class="mini danger" onclick="deleteMessage('${esc(m.id)}')">Delete</button>
+      </div></div>`;
+  };
+  el.innerHTML = `<div class="panel">
+    <h3>💌 Messages</h3>
+    <div class="panel-sub">Sent from the contact page. Each one is also emailed to you. Mark it done once you have replied.</div>
+    <div class="order-toolbar"><select id="msgShow" onchange="renderMessages()"><option value="open" ${show === 'open' ? 'selected' : ''}>Waiting for a reply</option><option value="all" ${show === 'all' ? 'selected' : ''}>All messages</option></select></div>
+    ${list.length ? list.map(card).join('') : `<div class="empty-state"><div class="em">💌</div>${show === 'open' && MESSAGES.length ? 'All caught up — every message is marked done.' : 'No messages yet.'}</div>`}
+  </div>`;
+}
+async function markMessage(id, handled) {
+  const res = await api('/messages/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ handled }) });
+  toast(res.ok ? (handled ? 'Marked as done ✓' : 'Moved back to waiting') : 'Could not change that'); loadMessages();
+}
+async function deleteMessage(id) {
+  if (!confirm('Delete this message?')) return;
+  const res = await api('/messages/' + encodeURIComponent(id), { method: 'DELETE' });
+  toast(res.ok ? 'Message deleted' : 'Delete failed'); loadMessages();
 }

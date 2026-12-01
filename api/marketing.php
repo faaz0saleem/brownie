@@ -27,6 +27,31 @@ function phone_key($p): string {
 }
 function money_text(int $n): string { return cfg()['currency'] . ' ' . number_format($n); }
 
+/**
+ * Sends an email after the visitor already has their answer, so a slow mail
+ * server never holds up a sign-up or an admin save. (Also means a "forgot
+ * password" answer takes the same time whether or not the email exists.)
+ */
+function mail_later(string $to, string $subject, string $text, string $tag = ''): void {
+  static $registered = false;
+  $GLOBALS['__fudgio_mail_queue'][] = [$to, $subject, $text, $tag];
+  if ($registered) return;
+  $registered = true;
+  register_shutdown_function(function () {
+    $q = $GLOBALS['__fudgio_mail_queue'] ?? [];
+    if (!$q) return;
+    ignore_user_abort(true);
+    if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();         // php-fpm
+    elseif (function_exists('litespeed_finish_request')) @litespeed_finish_request(); // LiteSpeed (Hostinger)
+    foreach ($q as [$to, $subject, $text, $tag]) {
+      try {
+        [$ok, $err] = send_mail($to, $subject, $text);
+        if (!$ok) error_log("Fudgio: email ($tag) to $to failed: $err");
+      } catch (Throwable $e) { error_log("Fudgio: email ($tag) to $to failed: " . $e->getMessage()); }
+    }
+  });
+}
+
 /* ---------------- program settings ---------------- */
 
 function program_get(): array {
@@ -390,18 +415,15 @@ function creators_page_url(): string { return rtrim((string) env('SITE_URL', 'ht
 function creator_notify_owner(string $name, string $email, string $handle, string $code, string $status): void {
   $list = preg_split('/[,;\s]+/', (string) env('ORDER_NOTIFY_TO', env('CONTACT_EMAIL', '')));
   $admin = rtrim((string) env('ADMIN_URL', 'https://admin.fudgio.com'), '/');
-  foreach (array_filter($list, fn($a) => filter_var($a, FILTER_VALIDATE_EMAIL)) as $to) {
-    [$ok, $err] = send_mail($to, "New creator: $name ($code)" . ($status === 'pending' ? ' — waiting for approval' : ''),
-      "$name ($email) joined Fudgio Creators.\nWhere they post: $handle\nCode: $code\nStatus: $status\n\nManage creators: $admin");
-    if (!$ok) error_log("Fudgio: creator email to $to failed: $err");
-  }
+  foreach (array_filter($list, fn($a) => filter_var($a, FILTER_VALIDATE_EMAIL)) as $to)
+    mail_later($to, "New creator: $name ($code)" . ($status === 'pending' ? ' — waiting for approval' : ''),
+      "$name ($email) joined Fudgio Creators.\nWhere they post: $handle\nCode: $code\nStatus: $status\n\nManage creators: $admin", 'new creator');
 }
 /** Emails a creator, quietly logging a failure (the dashboard pop-up still tells them). */
 function creator_email(string $id, string $subject, string $text): void {
   $c = creator_row($id);
   if (!$c || !filter_var($c['email'], FILTER_VALIDATE_EMAIL)) return;
-  [$ok, $err] = send_mail($c['email'], $subject, $text);
-  if (!$ok) error_log("Fudgio: email to creator $id failed: $err");
+  mail_later($c['email'], $subject, $text, "creator $id");
 }
 
 /** A fingerprint of the creator's password, kept in their session so a password change signs them out elsewhere. */
@@ -627,4 +649,45 @@ function creators_summary(): array {
     $s['pendingCommission'] += $c['stats']['pending']; $s['paid'] += $c['stats']['paid']; $s['clicks'] += $c['clicks'];
   }
   return ['summary' => $s, 'creators' => $all, 'program' => program_get()];
+}
+
+/* ---------------- contact-page messages ---------------- */
+
+const MESSAGE_TOPICS = ['Order question', 'Bulk or party order', 'Feedback', 'Creators', 'Something else'];
+
+/** A message from the contact page: saved for the admin and emailed to the owner. */
+function message_create(array $d): array {
+  $name = clean_text($d['name'] ?? '', 120);
+  $email = strtolower(clean_text($d['email'] ?? '', 191));
+  $phone = clean_text($d['phone'] ?? '', 40);
+  $topic = in_array($d['topic'] ?? '', MESSAGE_TOPICS, true) ? $d['topic'] : 'Something else';
+  $body = clean_text($d['message'] ?? '', 3000);
+  if ($name === '' || $body === '') return ['error' => 'Please add your name and a message.'];
+  if (!filter_var($email, FILTER_VALIDATE_EMAIL)) return ['error' => 'Please enter a valid email so we can reply.'];
+  $id = gen_id();
+  db()->prepare("INSERT INTO messages (id,name,email,phone,topic,body,handled,created_at) VALUES (?,?,?,?,?,?,0,?)")
+    ->execute([$id, $name, $email, $phone, $topic, $body, now_ms()]);
+  // Keep a year of messages; the occasional request tidies up.
+  if (mt_rand(1, 200) === 1) db()->prepare("DELETE FROM messages WHERE created_at < ?")->execute([now_ms() - 365 * 86400000]);
+  $admin = rtrim((string) env('ADMIN_URL', 'https://admin.fudgio.com'), '/');
+  $list = preg_split('/[,;\s]+/', (string) env('ORDER_NOTIFY_TO', env('CONTACT_EMAIL', '')));
+  foreach (array_filter($list, fn($a) => filter_var($a, FILTER_VALIDATE_EMAIL)) as $to)
+    mail_later($to, "Fudgio message: $topic — $name",
+      "$name wrote from the contact page.\n\nTopic: $topic\nEmail: $email" . ($phone !== '' ? "\nPhone: $phone" : '') . "\n\n$body\n\nReply to them at $email, or see all messages in the admin: $admin", 'contact');
+  return ['ok' => true];
+}
+function messages_all(): array {
+  $rows = db()->query("SELECT * FROM messages ORDER BY created_at DESC LIMIT 500")->fetchAll();
+  return array_map(fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'email' => $r['email'], 'phone' => $r['phone'], 'topic' => $r['topic'],
+    'body' => $r['body'], 'handled' => (bool) $r['handled'], 'createdAt' => (int) $r['created_at']], $rows);
+}
+function message_set_handled(string $id, bool $handled): bool {
+  $st = db()->prepare("UPDATE messages SET handled=? WHERE id=?");
+  $st->execute([$handled ? 1 : 0, $id]);
+  return $st->rowCount() > 0;
+}
+function message_delete(string $id): bool {
+  $st = db()->prepare("DELETE FROM messages WHERE id=?");
+  $st->execute([$id]);
+  return $st->rowCount() > 0;
 }

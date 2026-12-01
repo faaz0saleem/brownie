@@ -291,3 +291,10 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 .admin-modal .kpi { padding: 14px; }
 .admin-modal .kpi .value { font-size: 1.4rem; }
 @media (max-width: 700px) { .admin-modal .kpi-grid { grid-template-columns: 1fr 1fr !important; } }
+.nav-count { margin-left: auto; background: var(--accent); color: #fff; font-size: .7rem; font-weight: 800; border-radius: 99px; padding: 2px 8px; }
+.msg-card { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 12px; background: var(--panel-2); }
+.msg-card.is-done { opacity: .6; }
+.msg-top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.msg-body { white-space: pre-wrap; line-height: 1.55; margin-bottom: 12px; }
+.msg-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.msg-actions a.mini { text-decoration: none; display: inline-flex; align-items: center; }
