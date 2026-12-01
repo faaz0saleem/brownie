@@ -1,0 +1,21 @@
+# Fudgio admin (admin.fudgio.com) — security headers for the dashboard.
+# These replace the storefront's headers for this folder: the admin talks to
+# the API on fudgio.com, and must never be framed or indexed.
+Options -Indexes
+
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  # No other site may show the admin inside a frame (stops click-jacking).
+  Header always set X-Frame-Options "DENY"
+  Header always set Referrer-Policy "no-referrer"
+  Header always set X-Robots-Tag "noindex, nofollow"
+  Header always set Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
+  Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+  # Scripts only from here (plus Google's reCAPTCHA when it is switched on);
+  # data only to this site and the shop's API.
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://fudgio.com; connect-src 'self' https://fudgio.com; frame-src https://www.google.com; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+  Header unset X-Powered-By
+  <FilesMatch "\.html$">
+    Header always set Cache-Control "no-cache, must-revalidate"
+  </FilesMatch>
+</IfModule>

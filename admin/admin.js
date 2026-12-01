@@ -101,7 +101,15 @@ async function loadAccounts() {
     sel.innerHTML = '';
     list.forEach((a) => sel.appendChild(new Option(a.name, a.id, false, a.id === last)));
     wrap.hidden = false;
-  } catch { wrap.hidden = true; }
+  } catch {
+    wrap.hidden = true;
+    // If the shop cannot reach its database, say so: that also stops orders.
+    try {
+      const h = await (await fetch(API_BASE + '/health', { credentials: 'include' })).json();
+      if (h && h.ok === false) document.getElementById('loginErr').textContent =
+        'The shop cannot reach its database right now, so customers cannot place orders. See DEPLOY.md → "Is the database running?"';
+    } catch {}
+  }
 }
 async function login() {
   const err = document.getElementById('loginErr');
@@ -213,6 +221,7 @@ async function refreshAll() {
 // ---------- Dashboard ----------
 async function loadDashboard() {
   if (!can('dashboard')) return;
+  loadBlockers();
   const a = await (await api('/analytics')).json();
   const t = a.totals;
   const kpis = [
@@ -1002,4 +1011,28 @@ function renderInsights(d) {
       <div class="chart hours-chart">${d.hours.map((n, h) => `<div class="bar-col"><div class="bar-val">${n || ''}</div><div class="bar" style="height:${n / maxH * 100}%" title="${h}:00 – ${n} visits"></div><div class="bar-label">${h % 3 === 0 ? (h === 0 ? '12a' : h < 12 ? h + 'a' : h === 12 ? '12p' : (h - 12) + 'p') : ''}</div></div>`).join('')}</div>
     </div>`;
   renderLive(d.live);
+}
+
+
+/* ================= WHY NO ORDERS? ================= */
+// Anything stopping customers from ordering (store closed, sold out, SMS
+// failing, visitors but no orders), shown at the top until it is fixed.
+async function loadBlockers() {
+  let box = document.getElementById('salesBlockers');
+  let list = [];
+  try { const res = await api('/blockers'); if (res.ok) list = await res.json(); } catch { return; }
+  if (!list.length) { if (box) box.remove(); return; }
+  if (!box) {
+    box = document.createElement('div'); box.id = 'salesBlockers'; box.className = 'sales-blockers';
+    const anchor = document.getElementById('securityWarnings') || document.querySelector('.topbar');
+    anchor.parentNode.insertBefore(box, anchor.nextSibling);
+  }
+  const stop = list.some((b) => b.level === 'stop');
+  box.classList.toggle('is-stop', stop);
+  const actions = [];
+  if (list.some((b) => /CLOSED/.test(b.text)) && can('settings')) actions.push('<button class="btn-sm btn-save" onclick="quickToggleStore().then(loadBlockers)">🏪 Open the store</button>');
+  if (list.some((b) => /stock/i.test(b.text)) && can('products')) actions.push('<button class="btn-sm btn-toggle" onclick="restockAll().then(loadBlockers)">📦 Restock all</button>');
+  box.innerHTML = '<b>' + (stop ? '⛔ Customers cannot order right now' : '🔎 Why you might be getting fewer orders') + '</b>'
+    + '<ul>' + list.map((b) => `<li class="lv-${esc(b.level)}">${esc(b.text)} <span class="muted">${esc(b.fix)}</span></li>`).join('') + '</ul>'
+    + (actions.length ? '<div class="inv-actions" style="margin-top:12px;max-width:420px">' + actions.join('') + '</div>' : '');
 }

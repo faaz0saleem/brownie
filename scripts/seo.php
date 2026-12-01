@@ -68,14 +68,14 @@ function pages(): array {
   $p = [
     'index.html' => [
       'url'   => '/',
-      'title' => 'Fudgio — Handcrafted Fudgy Brownies Delivered in Lahore | Cash on Delivery',
-      'desc'  => 'Fudgio bakes rich, gooey, handcrafted brownies fresh to order and delivers them across Lahore. Three signature flavours — Classic Chocolate, Nutty Delight and Salted Caramel. Cash on Delivery, from Rs 190.',
+      'title' => 'Brownies in Lahore — Fresh, Fudgy & Delivered | Fudgio',
+      'desc'  => 'Order fresh, fudgy brownies online in Lahore — baked after you order and delivered anywhere in the city. Three signature flavours, Cash on Delivery, from Rs 190.',
       'index' => true,
       'priority' => '1.0',
     ],
     'menu.html' => [
       'url'   => '/menu',
-      'title' => 'Our Brownie Menu — 3 Signature Flavours | Fudgio Lahore',
+      'title' => 'Order Brownies Online in Lahore — Menu & Prices | Fudgio',
       'desc'  => "Browse Fudgio's brownie menu: Classic Chocolate, Nutty Delight and Salted Caramel. Single brownies or boxes of 6 and 9, baked fresh to order and delivered across Lahore. Cash on Delivery.",
       'index' => true,
       'priority' => '0.9',

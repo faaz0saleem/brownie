@@ -307,7 +307,9 @@ try {
       if (isset($cap['error'])) err($cap['error']);
       throttle('smssend', 25, 3600000);
       $r = phone_otp_send((string)($b['phone'] ?? ''), client_ip());
-      isset($r['error']) ? err($r['error']) : out(['ok'=>true,'sent'=>true]);
+      if (isset($r['error'])) err($r['error']);
+      // SMS gateway failed: the number is let through on the security image alone.
+      out(!empty($r['verified']) ? ['ok'=>true,'sent'=>false,'verified'=>true] : ['ok'=>true,'sent'=>true]);
     }
     if ($action==='check' && $method==='POST') {
       $b = body();
@@ -466,6 +468,7 @@ try {
   if ($path==='analytics'){ require_admin('dashboard'); out(analytics()); }
   if ($path==='insights'){ require_admin('dashboard'); $rg=(string)($_GET['range']??'today'); out(insights(in_array($rg,['today','7d','30d'],true)?$rg:'today')); }
   if ($path==='live'){ require_admin('dashboard'); out(live_now()); }
+  if ($path==='blockers'){ require_admin('dashboard'); out(sales_blockers()); }
   if ($path==='users'){ require_admin('customers'); out(users_all()); }
   if ($path==='settings'){ require_admin('settings'); if($method==='GET') out(settings_get()); out(settings_set(body())); }
   if ($path==='export/orders'){ require_admin('orders'); header('Content-Type: text/csv'); header('Content-Disposition: attachment; filename="fudgio-orders.csv"'); echo orders_csv(); exit; }

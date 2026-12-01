@@ -639,7 +639,10 @@ function product_photo(string $id): ?array {
 function resp_cache_dir(): string {
   static $dir = null;
   if ($dir !== null) return $dir;
-  $d = env('CACHE_DIR') ?: sys_get_temp_dir() . '/fudgio-cache-' . substr(sha1(__DIR__), 0, 10);
+  // Keyed by the code's folder and the database it reads, so two copies of the
+  // site on one account (a staging copy, say) never serve each other's answers.
+  $dbId = (string) (env('DATABASE_URL') ?: (env('DB_HOST') ? env('DB_HOST') . '/' . env('DB_NAME') : (env('DB_SQLITE_PATH') ?: 'sqlite')));
+  $d = env('CACHE_DIR') ?: sys_get_temp_dir() . '/fudgio-cache-' . substr(sha1(__DIR__ . '|' . $dbId), 0, 10);
   if (!is_dir($d)) @mkdir($d, 0700, true);
   return $dir = (is_dir($d) && is_writable($d)) ? $d : '';
 }
@@ -1000,6 +1003,18 @@ function settings_set(array $patch): array {
   resp_cache_clear();   // the storefront answer changed
   return $cur;
 }
+/** Stores a small JSON note in settings under $key (diagnostics the admin reads). */
+function settings_note(string $key, array $value): void {
+  try { db_upsert('settings', 'k', 'v', $key, json_encode($value)); } catch (Throwable $e) {}
+}
+function settings_note_get(string $key): ?array {
+  try {
+    $st = db()->prepare("SELECT v FROM settings WHERE k=?"); $st->execute([$key]);
+    $v = $st->fetchColumn();
+    return is_string($v) ? (json_decode($v, true) ?: null) : null;
+  } catch (Throwable $e) { return null; }
+}
+
 /* ---------------- admin accounts ----------------
    The owner signs in with ADMIN_TOKEN and can do everything, including adding
    staff. Each staff account has its own password and a list of the admin
@@ -1235,10 +1250,29 @@ function captcha_create(string $ip): array {
   db()->prepare("INSERT INTO captcha (id, answer_hash, expires_at, attempts, used, created_at) VALUES (?,?,?,0,0,?)")
      ->execute([$id, captcha_hash($code), $now + CAPTCHA_TTL_MS, $now]);
 
-  // Opportunistic cleanup so the table cannot grow without bound.
-  try { db()->prepare("DELETE FROM captcha WHERE expires_at < ?")->execute([$now - 3600000]); } catch (Throwable $e) {}
+  // Occasional cleanup so the table cannot grow without bound.
+  if (mt_rand(1, 20) === 1) { try { db()->prepare("DELETE FROM captcha WHERE expires_at < ?")->execute([$now - 3600000]); } catch (Throwable $e) {} }
 
-  return ['id' => $id, 'image' => captcha_image_data($code)];
+  // Without the GD image library the challenge used to be refused outright,
+  // which stopped every checkout. A drawn SVG is weaker but keeps the shop open.
+  $img = captcha_image_data($code);
+  if ($img === '') $img = captcha_svg_data($code);
+  return ['id' => $id, 'image' => $img];
+}
+/** The challenge drawn as an SVG (no GD needed): tilted letters over noise. */
+function captcha_svg_data(string $code): string {
+  $w = 220; $h = 70; $out = '';
+  for ($i = 0; $i < 7; $i++)
+    $out .= sprintf('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-width="%d" opacity=".55"/>',
+      random_int(0, $w), random_int(0, $h), random_int(0, $w), random_int(0, $h), random_int(0, 1) ? '#ff6a13' : '#ff2e88', random_int(1, 3));
+  for ($i = 0, $n = strlen($code); $i < $n; $i++) {
+    $x = 22 + $i * 38 + random_int(-4, 4); $y = 48 + random_int(-6, 6);
+    $out .= sprintf('<text x="%d" y="%d" transform="rotate(%d %d %d)" font-family="Arial,Helvetica,sans-serif" font-size="%d" font-weight="700" fill="#0b0a0a">%s</text>',
+      $x, $y, random_int(-24, 24), $x, $y, random_int(32, 40), $code[$i]);
+  }
+  for ($i = 0; $i < 60; $i++)
+    $out .= sprintf('<circle cx="%d" cy="%d" r="1.2" fill="%s"/>', random_int(0, $w), random_int(0, $h), random_int(0, 1) ? '#ff6a13' : '#ff2e88');
+  return 'data:image/svg+xml;base64,' . base64_encode('<svg xmlns="http://www.w3.org/2000/svg" width="' . $w . '" height="' . $h . '" viewBox="0 0 ' . $w . ' ' . $h . '"><rect width="100%" height="100%" fill="#fff"/>' . $out . '</svg>');
 }
 
 /** Answers are compared case-insensitively, so hash the normalised form. */
@@ -1389,8 +1423,20 @@ function phone_otp_send(string $phone, string $ip): array {
 
   [$ok, $err] = sms_send($e164, $text);
   if (!$ok) {
+    // The gateway is down or out of credit. Refusing here used to stop every
+    // sale until someone noticed. The customer has already solved the security
+    // image (the same check the shop uses when SMS is off), so let this
+    // checkout through and record the failure for the admin to see.
     error_log('Fudgio SMS send failed to ' . $e164 . ': ' . $err);
-    return ['error' => 'We could not send the code right now. Please try again in a moment.'];
+    rate_hit('smsfail', $ip);
+    // Staff can see this note, so web addresses (which may carry the gateway key) are cut out.
+    settings_note('smsLastError', ['at' => $now, 'error' => substr(preg_replace('#[a-z]+://\S+#i', '[gateway address]', $err), 0, 160)]);
+    $hash = password_hash(bin2hex(random_bytes(8)), PASSWORD_BCRYPT);
+    if ($row) db()->prepare("UPDATE phone_otp SET code_hash=?, expires_at=?, attempts=0, sends=sends+1, last_sent=?, verified_at=? WHERE phone=?")
+                 ->execute([$hash, $now, $now, $now, $e164]);
+    else db()->prepare("INSERT INTO phone_otp (phone,code_hash,expires_at,attempts,sends,last_sent,verified_at,created_at) VALUES (?,?,?,0,1,?,?,?)")
+              ->execute([$e164, $hash, $now, $now, $now, $now]);
+    return ['ok' => true, 'phone' => $e164, 'verified' => true, 'smsDown' => true];
   }
 
   $hash = password_hash($code, PASSWORD_BCRYPT);
@@ -1492,6 +1538,47 @@ function visit_stats(): array {
 function orders_signature(): array {
   $r = db()->query("SELECT COUNT(*) AS n, MAX(created_at) AS latest, SUM(LENGTH(status_history)) AS h FROM orders")->fetch();
   return ['count'=>(int)$r['n'], 'latest'=>(int)$r['latest'], 'sig'=>$r['n'] . '-' . $r['latest'] . '-' . $r['h']];
+}
+
+/**
+ * Anything that stops customers ordering, in plain words, for the admin's
+ * "why no orders?" card. Each check is cheap; the dashboard asks every time it
+ * loads.
+ */
+function sales_blockers(): array {
+  $out = [];
+  $s = settings_get();
+  if (empty($s['storeOpen']))
+    $out[] = ['level'=>'stop', 'text'=>'Your store is set to CLOSED, so nobody can place an order.', 'fix'=>'Open it in Settings (or the "Open/Close store" button).'];
+  $prods = products_all(true);
+  $active = array_values(array_filter($prods, fn($p) => $p['active']));
+  if (!$active) $out[] = ['level'=>'stop', 'text'=>'Every product is hidden, so the menu has nothing to buy.', 'fix'=>'Show at least one in Products & Stock.'];
+  $out_of = array_values(array_filter($active, fn($p) => (int)$p['stock'] <= 0));
+  if ($out_of && count($out_of) === count($active))
+    $out[] = ['level'=>'stop', 'text'=>'Everything is out of stock, so customers see "Sold out" and cannot buy anything.', 'fix'=>'Raise the stock in Products & Stock, or use "Restock all".'];
+  elseif ($out_of)
+    $out[] = ['level'=>'warn', 'text'=>'Out of stock: ' . implode(', ', array_column($out_of, 'name')) . '. Customers cannot buy ' . (count($out_of) === 1 ? 'it' : 'them') . '.', 'fix'=>'Raise the stock in Products & Stock.'];
+  $low = array_values(array_filter($active, fn($p) => (int)$p['stock'] > 0 && (int)$p['stock'] <= 5));
+  if ($low) $out[] = ['level'=>'info', 'text'=>'Running low: ' . implode(', ', array_map(fn($p) => $p['name'] . ' (' . $p['stock'] . ' left)', $low)) . '.', 'fix'=>'Restock before it sells out.'];
+
+  $fails = rate_count('smsfail', 86400000);
+  if ($fails > 0) {
+    $last = settings_note_get('smsLastError');
+    $out[] = ['level'=>'warn', 'text'=>"Your SMS service failed to send $fails code" . ($fails === 1 ? '' : 's') . ' in the last 24 hours' . ($last ? ' (last error: ' . $last['error'] . ')' : '') . '. Customers can still order using the security image.', 'fix'=>'Top up or fix the SMS account, then test it at /api/diag/sms.'];
+  }
+  if (!function_exists('imagecreatetruecolor'))
+    $out[] = ['level'=>'info', 'text'=>'The server has no GD image library, so checkout uses a simpler security image.', 'fix'=>'Turn on the "gd" PHP extension in hPanel → PHP Configuration.'];
+
+  // Visitors but no orders for a while: something above, or the checkout itself.
+  try {
+    $since = now_ms() - 3 * 86400000;
+    $st = db()->prepare("SELECT COUNT(*) FROM orders WHERE created_at > ?"); $st->execute([$since]); $orders = (int)$st->fetchColumn();
+    $st = db()->prepare("SELECT COUNT(*) FROM sessions WHERE started_at > ?"); $st->execute([$since]); $visits = (int)$st->fetchColumn();
+    $st = db()->prepare("SELECT COUNT(*) FROM sessions WHERE started_at > ? AND checkout_at IS NOT NULL"); $st->execute([$since]); $checkouts = (int)$st->fetchColumn();
+    if ($orders === 0 && $visits >= 20)
+      $out[] = ['level'=>'warn', 'text'=>"No orders in the last 3 days, although $visits people visited" . ($checkouts ? " and $checkouts reached checkout" : '') . '.', 'fix'=>'Check the items above, then place a test order yourself from your phone.'];
+  } catch (Throwable $e) {}
+  return $out;
 }
 
 /* ---------------- live visitors & shopping sessions ----------------

@@ -20,6 +20,15 @@ On `admin.fudgio.com` everyone picks their name from the **Who are you?** list, 
 - Changing `ADMIN_TOKEN` signs the owner out everywhere; staff stay signed in.
 - Sign-in is limited to 20 attempts per device per 15 minutes, and 20 wrong passwords per account per hour.
 
+## When orders stop
+
+The admin shows a red **"Customers cannot order right now"** card (or an orange one for smaller problems) whenever something is blocking sales: the store set to closed, products sold out or running low, the SMS service failing, or visitors arriving but nobody ordering for three days. It has one-click **Open the store** and **Restock all** buttons. The sign-in page says so when the database itself cannot be reached.
+
+Checkout keeps working when parts of it fail:
+- **SMS gateway down or out of credit** — customers are let through on the security image (as when SMS is off), and the admin warns you.
+- **No GD image library on the server** — the security image is drawn as SVG instead of refusing every checkout.
+- **Server trouble** — customers are told to try again or call **+92 316 4286424** instead of being stuck.
+
 ## Ready for busy days
 
 Tested with 200 people browsing at once and 100 orders arriving at the same moment:

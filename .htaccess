@@ -2,6 +2,15 @@
 Options -Indexes
 RewriteEngine On
 
+# --- Always HTTPS on the shop. Passwords, phone numbers and addresses must
+# never travel in plain text. A proxy or Cloudflare that already speaks HTTPS
+# to the visitor says so in a header; those requests are left alone. ---
+RewriteCond %{HTTPS} !=on
+RewriteCond %{HTTP:X-Forwarded-Proto} !https [NC]
+RewriteCond %{HTTP:CF-Visitor} !https [NC]
+RewriteCond %{HTTP_HOST} ^(www\.)?fudgio\.com$ [NC]
+RewriteRule ^(.*)$ https://fudgio.com/$1 [R=301,L]
+
 # --- Route all /api/* requests to the PHP front controller ---
 RewriteRule ^api/?$      api/index.php  [L]
 RewriteCond %{REQUEST_URI} !^/api/index\.php
@@ -20,6 +29,15 @@ RewriteCond %{QUERY_STRING} (^|&)b=salted-caramel(&|$)
 RewriteRule ^product/?$ /brownies/salted-caramel? [R=301,L]
 RewriteRule ^product/?$ /menu? [R=301,L]
 
+# --- For a while the site sold bandanas, and Google indexed those pages.
+# Send each one to its brownie equivalent (301) instead of a "not found", so
+# the links and ranking they earned come back to the brownie pages. ---
+RewriteRule ^(shop|bandana|saved)/?$ /menu [R=301,L,NC]
+RewriteRule ^bandanas(/.*)?$ /menu [R=301,L,NC]
+RewriteRule ^how-to-wear/?$ / [R=301,L,NC]
+RewriteRule ^shipping/?$ /delivery [R=301,L,NC]
+RewriteRule ^care/?$ /ingredients [R=301,L,NC]
+
 # --- One canonical hostname: www -> non-www, so ranking isn't split ---
 RewriteCond %{HTTP_HOST} ^www\.fudgio\.com$ [NC]
 RewriteRule ^(.*)$ https://fudgio.com/$1 [R=301,L]
@@ -37,6 +55,10 @@ DirectoryIndex index.html index.php
 
 # --- Protect sensitive files ---
 <FilesMatch "(^\.env|^\.|\.(git|md|lock|sqlite|db|ini|log|bak|sql|yml|yaml)$|package(-lock)?\.json$)">
+  Require all denied
+</FilesMatch>
+# Server-side leftovers that are not part of the website.
+<FilesMatch "^(app\.js|request\.json|ecosystem\.config\.cjs)$">
   Require all denied
 </FilesMatch>
 RedirectMatch 404 /\.env

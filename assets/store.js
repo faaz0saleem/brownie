@@ -252,7 +252,7 @@ function onStoreSettings(fn){ _settingsWaiters ? _settingsWaiters.push(fn) : fn(
    with a plain CSS rule instead would blank out every re-rendered card,
    because the replacements are new nodes that nothing is observing. ---- */
 var _fuIO = null, _fuSeen = 0;
-var FU_REVEAL_SELECTOR = '.section-head,.card,.feature,.step,.quote,.cta-band,.panel,.pd-art,.pd-info';
+var FU_REVEAL_SELECTOR = '.section-head,.card,.feature,.step,.quote,.cta-band,.panel,.pd-art,.pd-info,.tile,.faq-list details,.areas li';
 function revealIn(root){
   if(!_fuIO) return;                                  // disabled: nothing to do
   var scope = root || document;
@@ -412,3 +412,74 @@ function renderProductDetail(slug){
   loadLiveStock(paint);
   updateCount();
 }
+
+
+/* ---- Scroll-linked motion ------------------------------------------------
+   The header slims once you scroll, the hero picture grows into place, the
+   dark statement lights up word by word, and figures count up when they come
+   into view. All of it is decoration on top of content that is already in
+   the page: with reduced motion, no JavaScript or a crawler, every word and
+   number is simply there. One scroll listener, throttled to animation frames. */
+(function(){
+  function ready(fn){ if(document.readyState!=='loading') fn(); else document.addEventListener('DOMContentLoaded',fn); }
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function wrapWords(el){
+    Array.prototype.slice.call(el.childNodes).forEach(function(n){
+      if(n.nodeType === 3){
+        var frag = document.createDocumentFragment();
+        n.textContent.split(/(\s+)/).forEach(function(part){
+          if(!part) return;
+          if(/^\s+$/.test(part)) frag.appendChild(document.createTextNode(part));
+          else { var w = document.createElement('span'); w.className = 'w'; w.textContent = part; frag.appendChild(w); }
+        });
+        n.parentNode.replaceChild(frag, n);
+      } else if(n.nodeType === 1) wrapWords(n);
+    });
+  }
+  ready(function(){
+    var header = document.querySelector('.site-header');
+    var stage = document.getElementById('heroStage');
+    var story = document.querySelector('[data-words]');
+    var words = [];
+    if(story && !reduce){ wrapWords(story); words = story.querySelectorAll('.w'); document.documentElement.classList.add('story-js'); }
+    var ticking = false;
+    function frame(){
+      ticking = false;
+      var vh = window.innerHeight || 800;
+      if(header) header.classList.toggle('scrolled', window.scrollY > 8);
+      if(stage && !reduce){
+        var p = Math.min(1, Math.max(0, 1 - stage.getBoundingClientRect().top / vh));
+        stage.style.transform = 'scale(' + (0.9 + 0.1 * p).toFixed(4) + ')';
+      }
+      if(words.length){
+        var r = story.getBoundingClientRect();
+        var prog = Math.min(1, Math.max(0, (vh * 0.85 - r.top) / (r.height + vh * 0.35)));
+        var lit = Math.round(prog * words.length);
+        for(var i = 0; i < words.length; i++) words[i].classList.toggle('lit', i < lit);
+      }
+    }
+    function onScroll(){ if(!ticking){ ticking = true; requestAnimationFrame(frame); } }
+    window.addEventListener('scroll', onScroll, { passive:true });
+    window.addEventListener('resize', onScroll);
+    frame();
+
+    // Figures marked data-count run up from zero the first time they are seen.
+    var counters = document.querySelectorAll('[data-count]');
+    if(reduce || !counters.length || !('IntersectionObserver' in window)) return;
+    var io = new IntersectionObserver(function(entries){
+      entries.forEach(function(e){
+        if(!e.isIntersecting) return;
+        io.unobserve(e.target);
+        var el = e.target, to = Number(el.getAttribute('data-count')) || 0, t0 = null;
+        if(!to) return;
+        (function step(ts){
+          if(t0 === null) t0 = ts;
+          var k = Math.min(1, (ts - t0) / 1100), v = Math.round(to * (1 - Math.pow(1 - k, 3)));
+          el.textContent = v.toLocaleString('en-US');
+          if(k < 1) requestAnimationFrame(step);
+        })(performance.now());
+      });
+    }, { threshold:0.6 });
+    Array.prototype.forEach.call(counters, function(c){ io.observe(c); });
+  });
+})();

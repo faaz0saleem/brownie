@@ -269,3 +269,11 @@ tr.is-off td { opacity: .6; }
 .hours-chart .bar-col { min-width: 0; }
 code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-size: .82em; }
 @media (max-width: 720px) { .kpi-grid-2 { grid-template-columns: 1fr 1fr; } }
+
+/* "Why no orders?" — what is stopping customers ordering, until it is fixed. */
+.sales-blockers { border: 1px solid var(--orange); background: rgba(255,106,19,.10); border-radius: 14px; padding: 16px 18px; margin: 0 0 22px; font-size: .9rem; line-height: 1.5; }
+.sales-blockers.is-stop { border-color: var(--pink); background: rgba(255,46,136,.14); }
+.sales-blockers ul { margin: 8px 0 0 18px; }
+.sales-blockers li + li { margin-top: 6px; }
+.sales-blockers li.lv-stop { font-weight: 700; }
+.sales-blockers .muted { display: block; font-size: .82rem; }
