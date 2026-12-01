@@ -277,3 +277,17 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 .sales-blockers li + li { margin-top: 6px; }
 .sales-blockers li.lv-stop { font-weight: 700; }
 .sales-blockers .muted { display: block; font-size: .82rem; }
+
+/* ---- Discount codes & creators ---- */
+.inv-row select, .inv-row textarea { flex: 1; min-width: 0; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: .88rem; font-family: inherit; }
+.inv-row input, .inv-row select, .inv-row textarea { color-scheme: dark; }
+.inv-row input::placeholder { text-transform: none; }
+.inv-row input[type=checkbox] { flex: 0 0 auto; width: 18px; height: 18px; accent-color: var(--accent); }
+.panel-sub a { color: var(--accent); }
+#view-codes td.mono, #view-creators td.mono, .admin-modal td.mono { white-space: nowrap; }
+#view-codes td, #view-creators td { vertical-align: middle; }
+.admin-modal .am-inner.wide { width: min(860px, 100%); }
+.admin-modal .kpi-grid { gap: 10px; }
+.admin-modal .kpi { padding: 14px; }
+.admin-modal .kpi .value { font-size: 1.4rem; }
+@media (max-width: 700px) { .admin-modal .kpi-grid { grid-template-columns: 1fr 1fr !important; } }

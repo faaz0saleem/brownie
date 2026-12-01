@@ -128,6 +128,23 @@ function out_cacheable(string $json, int $seconds): void {
   header('Vary: X-Admin-Token');
   echo $json; exit;
 }
+/** An order as its customer may see it: without what the creator earns on it. */
+function order_public(array $o): array { unset($o['commission'], $o['creatorId']); return $o; }
+/** The creator signed in on this browser, if any. A password change elsewhere signs them out. */
+function current_creator(): ?array {
+  if (session_status() === PHP_SESSION_NONE) {
+    if (empty($_COOKIE[session_name()])) return null;
+    session_on();
+  }
+  if (empty($_SESSION['cid'])) return null;
+  $r = creator_row((string)$_SESSION['cid']);
+  if (!$r || !hash_equals(creator_fp($r), (string)($_SESSION['cfp'] ?? ''))) { unset($_SESSION['cid'], $_SESSION['cfp']); return null; }
+  return $r;
+}
+function creator_session(array $r): void {
+  session_on(); session_regenerate_id(true);
+  $_SESSION['cid'] = $r['id']; $_SESSION['cfp'] = creator_fp($r);
+}
 function public_user(?array $u): ?array { return $u ? ['id'=>$u['id'],'name'=>$u['name'],'email'=>$u['email'],'phone'=>$u['phone'],'avatarUrl'=>$u['avatarUrl']??null,'city'=>$u['city'],'address'=>$u['address'],'orders'=>$u['orders'],'totalSpent'=>$u['totalSpent']] : null; }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -385,8 +402,8 @@ try {
         $cap = captcha_check((string)($b['captchaId'] ?? ''), (string)($b['captchaAnswer'] ?? ''));
         if (isset($cap['error'])) err($cap['error']);
       }
-      $r=order_create($b['items']??[], $cust, $u['id']??null, (string)($b['orderKey'] ?? ''));
-      if (isset($r['error'])) err($r['error']);
+      $r=order_create($b['items']??[], $cust, $u['id']??null, (string)($b['orderKey'] ?? ''), (string)($b['coupon'] ?? ''));
+      if (isset($r['error'])) out(['error'=>$r['error']] + (isset($r['field']) ? ['field'=>$r['field']] : []), 400);
       // Single-use: the same confirmed number cannot be replayed for a second
       // order without asking for a new code.
       if (sms_ready()) phone_otp_consume((string)($cust['phone'] ?? ''));
@@ -396,7 +413,7 @@ try {
       // server. Content-Length plus Connection: close lets the browser treat
       // the response as finished even where the request cannot be formally
       // detached, and ignore_user_abort keeps the email going once it has.
-      $payload = json_encode(['order'=>$r['order']]);
+      $payload = json_encode(['order'=>order_public($r['order'])]);
       http_response_code(201);
       ignore_user_abort(true);
       header('Content-Length: ' . strlen($payload));
@@ -427,7 +444,7 @@ try {
     throttle('track', 30, 900000);   // stops order-number/phone guessing
     $b=body(); $o=order_get(trim($b['orderId']??''));
     if(!$o || preg_replace('/\D/','',$o['customer']['phone']??'') !== preg_replace('/\D/','',$b['phone']??'')) err('No order found with that number and phone.',404);
-    out($o);
+    out(order_public($o));
   }
 
   // ---- auth ----
@@ -462,7 +479,105 @@ try {
       user_update($u['id'], array_filter(['name'=>$b['name']??null,'phone'=>$b['phone']??null,'city'=>$b['city']??null,'address'=>$b['address']??null], fn($v)=>$v!==null));
       out(['user'=>public_user(user_by_id($u['id']))]); }
   }
-  if ($path==='my/orders'){ $u=current_user(); if(!$u) err('Not signed in.',401); out(orders_all($u['id'])); }
+  if ($path==='my/orders'){ $u=current_user(); if(!$u) err('Not signed in.',401); out(array_map('order_public', orders_all($u['id']))); }
+
+  // ---- discount codes (public preview; the order is what really checks) ----
+  if ($path==='coupon/check' && $method==='POST') {
+    throttle('coupon', 40, 900000);   // stops anyone guessing codes by the thousand
+    $b = body(4096);
+    $v = discount_validate((string)($b['code'] ?? ''), max(0, (int)($b['subtotal'] ?? 0)));
+    if (isset($v['error']) && !isset($v['minSubtotal'])) err($v['error']);
+    // Below the minimum the code is still real: say what it does and what it needs.
+    $row = $v['row'] ?? discount_code_row((string)($b['code'] ?? ''));
+    out(discount_public($row) + ['discount'=>$v['discount'] ?? 0, 'freeShip'=>$v['freeShip'] ?? false, 'note'=>$v['error'] ?? '']);
+  }
+  // A visit through a creator's link (?ref=CODE): counts the click, returns the code to apply.
+  if ($path==='ref' && $method==='POST') {
+    throttle('ref', 60, 3600000);
+    $info = creator_click((string)(body(1024)['code'] ?? ''), client_ip());
+    $info ? out($info) : err('That link has expired.', 404);
+  }
+
+  // ---- creator program (the creators page) ----
+  if ($seg[0]==='creator') {
+    $action = $seg[1] ?? '';
+    if ($action==='program' && $method==='GET') {
+      $p = program_get();
+      out(['enabled'=>$p['enabled'], 'discountPct'=>$p['discountPct'], 'commissionPct'=>$p['commissionPct'], 'minPayout'=>$p['minPayout'], 'currency'=>cfg()['currency']]);
+    }
+    if ($action==='signup' && $method==='POST') {
+      $b = body(16384);
+      $cap = captcha_check((string)($b['captchaId'] ?? ''), (string)($b['captchaAnswer'] ?? ''));
+      if (isset($cap['error'])) out(['error'=>$cap['error'], 'field'=>'captcha'], 400);
+      throttle('creatorsignup', 6, 3600000);
+      $r = creator_signup($b);
+      if (isset($r['error'])) err($r['error']);
+      creator_session($r['creator']);
+      out(creator_dashboard($r['creator']), 201);
+    }
+    if ($action==='login' && $method==='POST') {
+      throttle('creatorlogin', 15, 900000);
+      $b = body(4096);
+      $r = creator_login((string)($b['email'] ?? ''), (string)($b['password'] ?? ''));
+      usleep(200000);
+      if (!$r) err('Wrong email or password.', 401);
+      creator_session($r);
+      out(creator_dashboard($r));
+    }
+    if ($action==='logout' && $method==='POST') { session_on(); unset($_SESSION['cid'], $_SESSION['cfp']); out(['ok'=>true]); }
+    if ($action==='forgot' && $method==='POST') {
+      throttle('creatorforgot', 5, 3600000);
+      creator_forgot((string)(body(2048)['email'] ?? ''));
+      out(['ok'=>true]);   // the same answer whether or not the email has an account
+    }
+    if ($action==='reset' && $method==='POST') {
+      throttle('creatorreset', 10, 3600000);
+      $b = body(2048);
+      $r = creator_reset((string)($b['token'] ?? ''), (string)($b['password'] ?? ''));
+      if (isset($r['error'])) err($r['error']);
+      creator_session($r['creator']);
+      out(creator_dashboard($r['creator']));
+    }
+    $me = current_creator();
+    if (!$me && $action==='me' && $method==='GET') out(['creator'=>null]);   // signed out: show the landing page
+    if (!$me) err('Please sign in.', 401);
+    if ($action==='me' && $method==='GET') out(creator_dashboard($me));
+    if ($action==='me' && $method==='PATCH') {
+      $r = creator_update_self($me['id'], body(8192));
+      if (isset($r['error'])) err($r['error']);
+      creator_session($r['creator']);   // keeps this browser signed in after a password change
+      out(creator_dashboard($r['creator']));
+    }
+    if ($action==='ack' && $method==='POST') { creator_ack($me['id']); out(creator_dashboard(creator_row($me['id']))); }
+    err('Not found', 404);
+  }
+
+  // ---- admin: discount codes ----
+  if ($seg[0]==='codes') {
+    require_admin('marketing');
+    $cid = $seg[1] ?? '';
+    if ($cid==='' && $method==='GET') out(codes_all());
+    if ($cid==='' && $method==='POST') { $r=code_create(body()); isset($r['error'])?err($r['error']):out($r['code'],201); }
+    if ($cid!=='' && $method==='PATCH') { $r=code_update($cid, body()); isset($r['error'])?err($r['error'], $r['error']==='Not found'?404:400):out($r['code']); }
+    if ($cid!=='' && $method==='DELETE') { code_delete($cid)?out(['ok'=>true]):err('Not found',404); }
+    err('Not found',404);
+  }
+  // ---- admin: creators ----
+  if ($seg[0]==='creators') {
+    require_admin('marketing');
+    $cid = $seg[1] ?? '';
+    if ($cid==='' && $method==='GET') out(creators_summary());
+    if ($cid==='' && $method==='POST') { $r=creator_signup(body(16384), true); isset($r['error'])?err($r['error']):out(map_creator($r['creator']),201); }
+    if ($cid==='program' && $method==='PATCH') out(program_set(body()));
+    $sub = $seg[2] ?? '';
+    if ($cid!=='' && $sub==='' && $method==='GET') { $c=creator_detail($cid); $c?out($c):err('Not found',404); }
+    if ($cid!=='' && $sub==='' && $method==='PATCH') { $r=creator_admin_update($cid, body()); isset($r['error'])?err($r['error'], $r['error']==='Not found'?404:400):out($r['creator']); }
+    if ($cid!=='' && $sub==='' && $method==='DELETE') { creator_delete($cid)?out(['ok'=>true]):err('Not found',404); }
+    if ($sub==='payouts' && $method==='POST') { $r=creator_payout_add($cid, body()); isset($r['error'])?err($r['error']):out($r['creator'],201); }
+    if ($sub==='payouts' && $method==='DELETE') { creator_payout_delete($cid, (string)($seg[3] ?? ''))?out(creator_detail($cid)):err('Not found',404); }
+    if ($sub==='password' && $method==='POST') { $r=creator_set_password($cid, (string)(body()['password'] ?? '')); isset($r['error'])?err($r['error']):out($r); }
+    err('Not found',404);
+  }
 
   // ---- admin: analytics / users ----
   if ($path==='analytics'){ require_admin('dashboard'); out(analytics()); }

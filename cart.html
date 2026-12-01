@@ -37,7 +37,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap"/></noscript>
-<link rel="stylesheet" href="/assets/store.css?v=1ba7bbd8"/>
+<link rel="stylesheet" href="/assets/store.css?v=85ff67c4"/>
 </head>
 <body>
 <header class="site-header"><div class="wrap nav">
@@ -81,6 +81,7 @@
       <a id="mail" href="#">Email us</a>
       <a href="/bulk-orders">Bulk &amp; party orders</a>
       <a href="/contact">Contact us</a>
+      <a href="/creators">Creators &amp; affiliates</a>
       <p style="color:rgba(255,255,255,.55);font-size:.86rem;margin-top:10px">🚚 Delivering across Lahore<br>💵 Cash on Delivery only</p>
     </div>
   </div>
@@ -91,10 +92,11 @@
 </div></footer>
 <div class="toast" id="toast"></div>
 
-<script src="/assets/store.js?v=1ba7bbd8"></script>
+<script src="/assets/store.js?v=85ff67c4"></script>
 <script>
 document.getElementById('yr').textContent=new Date().getFullYear();
-function render(){
+function render(msg){
+  msg = typeof msg==='string' ? msg : '';
   var cart=getCart(), root=document.getElementById('root');
   if(!cart.length){ root.innerHTML='<div class="empty"><div class="em">🛒</div><p>Your cart is empty.</p><a href="/#menu" class="btn btn-primary" style="margin-top:18px">Browse the menu</a></div>'; updateCount(); return; }
   var items=cart.map(function(i){
@@ -115,8 +117,11 @@ function render(){
   root.innerHTML='<div class="split"><div class="panel"><h3>Items ('+cartQty()+')</h3>'+items+'</div>'
     +'<div class="panel summary"><h3>Order summary</h3>'
     +'<div class="srow"><span>Subtotal</span><span>'+money(cartSubtotal())+'</span></div>'
+    +discountRowHTML()
     +'<div class="srow"><span>Delivery</span><span>'+(cartDelivery()===0?'FREE':money(cartDelivery()))+'</span></div>'
+    +freeDeliveryHint()
     +'<div class="srow tot"><span>Total</span><span>'+money(cartTotal())+'</span></div>'
+    +couponBoxHTML(msg)
     +'<div class="cod">💵 Cash on Delivery only</div>'
     +(cartHasSoldOut()
         ? '<div class="err" style="text-align:center">Please remove the sold-out item to continue.</div>'
@@ -125,12 +130,21 @@ function render(){
     +'<a href="/#menu" class="btn btn-ghost btn-block" style="margin-top:10px">Add more brownies</a></div></div>';
   updateCount();
 }
+/* How close the basket is to free delivery — a nudge that grows the order. */
+function freeDeliveryHint(){
+  var sub=cartSubtotal(), left=FUDGIO.freeOver-sub;
+  if(cartDelivery()===0 || !(FUDGIO.freeOver>0) || left<=0) return '';
+  var pct=Math.max(4, Math.min(100, Math.round(sub/FUDGIO.freeOver*100)));
+  return '<div class="free-hint"><div>Add <b>'+money(left)+'</b> more for <b>free delivery</b> 🚚</div><div class="free-bar"><span style="width:'+pct+'%"></span></div></div>';
+}
+window.couponRerender = render;
 function cartHasSoldOut(){ return getCart().some(function(i){ return !inStock(getProduct(i.id)); }); }
 function chg(key,d){ var c=getCart(); var it=c.filter(function(i){return i.key===key;})[0]; if(!it)return; it.qty+=d; if(it.qty<=0)c=c.filter(function(i){return i.key!==key;}); saveCart(c); render(); }
 function rm(key){ saveCart(getCart().filter(function(i){return i.key!==key;})); render(); toast('Removed'); }
 render();
-loadLiveStock(render);      // repaint once real stock arrives
-onStoreSettings(render);    // and again once the real delivery pricing lands
+loadLiveStock(function(){ render(); });      // repaint once real stock arrives
+onStoreSettings(function(){ render(); });    // and again once the real delivery pricing lands
+refreshCoupon(function(msg){ render(msg || ''); });   // the applied code's current value, or that it ended
 </script>
 </body>
 </html>

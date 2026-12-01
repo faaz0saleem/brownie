@@ -5,6 +5,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/mailer.php';
 require_once __DIR__ . '/sms.php';
+require_once __DIR__ . '/marketing.php';   // discount codes and creators
 
 /* ---------------- .env loader ----------------------------------------------
    Two files, read in order:
@@ -172,7 +173,7 @@ function db_connect_pgsql(string $url): PDO {
    any real work. Now it runs once per DB_VERSION: a single cheap read tells
    every later request the database is already set up. Bump DB_VERSION whenever
    db_setup() changes what it creates. */
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 function db_init(PDO $pdo, string $driver): void {
   if (db_version($pdo) >= DB_VERSION) return;
@@ -264,6 +265,21 @@ function db_setup(PDO $pdo, string $driver): void {
     page VARCHAR(191), landing VARCHAR(191), source VARCHAR(80), device VARCHAR(12), pages INT DEFAULT 1,
     cart_items TEXT, cart_value INT DEFAULT 0, cart_at BIGINT, checkout_at BIGINT, order_id VARCHAR(40), ordered_at BIGINT)");
   $pdo->exec("CREATE TABLE IF NOT EXISTS counters (name VARCHAR(40) PRIMARY KEY, value BIGINT)");
+  // Discount codes, and the creators (affiliates) who each have one. Named
+  // apart from the bandana version's "coupons" table, which an old database
+  // may still hold with different columns.
+  $pdo->exec("CREATE TABLE IF NOT EXISTS discount_codes (
+    id VARCHAR(40) PRIMARY KEY, code VARCHAR(40), kind VARCHAR(12), value INT DEFAULT 0,
+    min_subtotal INT DEFAULT 0, max_uses INT DEFAULT 0, uses INT DEFAULT 0, once_per_customer INT DEFAULT 0,
+    expires_at BIGINT, active INT DEFAULT 1, note VARCHAR(200), creator_id VARCHAR(40), created_at BIGINT)");
+  $pdo->exec("CREATE TABLE IF NOT EXISTS creators (
+    id VARCHAR(40) PRIMARY KEY, name VARCHAR(120), email VARCHAR(191), phone VARCHAR(40), handle VARCHAR(255),
+    audience VARCHAR(60), pitch TEXT, code VARCHAR(40), discount_pct INT DEFAULT 5, commission_pct INT DEFAULT 10,
+    status VARCHAR(12), password_hash VARCHAR(255), payout_method VARCHAR(30), payout_details VARCHAR(255),
+    terms_version INT DEFAULT 1, terms_seen INT DEFAULT 1, terms_note TEXT, clicks INT DEFAULT 0,
+    reset_hash VARCHAR(64), reset_expires BIGINT, created_at BIGINT, last_login_at BIGINT)");
+  $pdo->exec("CREATE TABLE IF NOT EXISTS creator_payouts (
+    id VARCHAR(40) PRIMARY KEY, creator_id VARCHAR(40), amount INT, note VARCHAR(200), created_at BIGINT)");
   // Admin staff accounts and their sign-ins (see "admin accounts" below).
   $pdo->exec("CREATE TABLE IF NOT EXISTS admin_users (
     id VARCHAR(40) PRIMARY KEY, name VARCHAR(80), password_hash VARCHAR(255), perms TEXT,
@@ -277,6 +293,10 @@ function db_setup(PDO $pdo, string $driver): void {
   // Columns added since the first version.
   db_add_column($pdo, 'orders', 'client_key', 'VARCHAR(64)', $driver);   // makes a retried checkout safe
   db_add_column($pdo, 'products', 'image_ver', 'VARCHAR(16)', $driver);   // cache-busts a product photo URL
+  db_add_column($pdo, 'orders', 'coupon_code', 'VARCHAR(40)', $driver);   // the discount code used, if any
+  db_add_column($pdo, 'orders', 'discount', 'INT DEFAULT 0', $driver);    // rupees taken off by it
+  db_add_column($pdo, 'orders', 'creator_id', 'VARCHAR(40)', $driver);    // the creator whose code it was
+  db_add_column($pdo, 'orders', 'commission', 'INT DEFAULT 0', $driver);  // what that creator earns on it
 
   // Every lookup the shop makes under load has an index, so none of them
   // reads a whole table that grows with traffic.
@@ -294,6 +314,11 @@ function db_setup(PDO $pdo, string $driver): void {
   db_index($pdo, 'idx_admin_sessions_user', 'admin_sessions', 'user_id', false, $driver);
   db_index($pdo, 'idx_sessions_seen', 'sessions', 'last_seen', false, $driver);
   db_index($pdo, 'idx_sessions_start', 'sessions', 'started_at', false, $driver);
+  db_index($pdo, 'uq_discount_codes_code', 'discount_codes', 'code', true, $driver);
+  db_index($pdo, 'uq_creators_email', 'creators', 'email', true, $driver);
+  db_index($pdo, 'idx_orders_creator', 'orders', 'creator_id', false, $driver);
+  db_index($pdo, 'idx_orders_coupon', 'orders', 'coupon_code', false, $driver);
+  db_index($pdo, 'idx_payouts_creator', 'creator_payouts', 'creator_id', false, $driver);
 
   $count = (int) $pdo->query("SELECT COUNT(*) AS c FROM products")->fetch()['c'];
   if ($count === 0) db_seed($pdo);
@@ -515,6 +540,8 @@ function map_order(array $r): array {
     'subtotal'=>(int)$r['subtotal'],'deliveryFee'=>(int)$r['delivery_fee'],'total'=>(int)$r['total'],
     'paymentMethod'=>$r['payment_method'],'status'=>$r['status'],'statusHistory'=>jdec($r['status_history']),
     'createdAt'=>(int)$r['created_at'],
+    'couponCode'=>$r['coupon_code'] ?? null, 'discount'=>(int)($r['discount'] ?? 0),
+    'creatorId'=>$r['creator_id'] ?? null, 'commission'=>(int)($r['commission'] ?? 0),
   ];
 }
 function map_user(array $r): array {
@@ -671,6 +698,7 @@ function next_order_id(): string {
   return 'FUD-' . $v;
 }
 class SoldOut extends RuntimeException {}
+class CodeUsedUp extends RuntimeException {}
 // Strip markup and control characters from anything a customer types, and cap
 // its length. Output is still escaped when rendered — this is defence in depth.
 function clean_text($s, int $max = 200): string {
@@ -695,7 +723,7 @@ function order_by_client_key(string $key): ?array {
  * the button again, the same key returns the same order (with 'repeat' set)
  * instead of a second order or a confusing "try again later".
  */
-function order_create(array $items, array $customer, ?string $userId, string $clientKey = ''): array {
+function order_create(array $items, array $customer, ?string $userId, string $clientKey = '', string $couponCode = ''): array {
   if ($clientKey !== '' && ($prev = order_by_client_key($clientKey))) return ['order' => $prev, 'repeat' => true];
   if (!preg_match('/^[A-Za-z0-9_-]{16,64}$/', $clientKey)) $clientKey = '';
 
@@ -795,7 +823,18 @@ function order_create(array $items, array $customer, ?string $userId, string $cl
   if ($subtotal > $maxValue)
     return ['error' => 'For large orders please contact us directly so we can arrange it properly.'];
 
-  $delivery = $subtotal >= $s['freeDeliveryOver'] ? 0 : $s['deliveryFee'];
+  // A discount code is checked here, on the server, against the real basket —
+  // whatever the browser showed is only a preview.
+  $code = null; $discount = 0; $freeShip = false;
+  if (trim($couponCode) !== '') {
+    $v = discount_validate($couponCode, $subtotal, (string)($customer['phone'] ?? ''), (string)($customer['email'] ?? ''));
+    if (isset($v['error'])) return ['error' => $v['error'], 'field' => 'coupon'];
+    $code = $v['row']; $discount = $v['discount']; $freeShip = $v['freeShip'];
+  }
+  $delivery = ($freeShip || $subtotal >= $s['freeDeliveryOver']) ? 0 : $s['deliveryFee'];
+  // A creator earns their share of what the customer paid for the brownies.
+  $creator = ($code && $code['creator_id']) ? creator_row((string)$code['creator_id']) : null;
+  $commission = $creator ? (int) round(($subtotal - $discount) * (int)$creator['commission_pct'] / 100) : 0;
   $now = now_ms();
   $order = [
     'id'=>'','userId'=>$userId,'items'=>$lineItems,
@@ -804,7 +843,9 @@ function order_create(array $items, array $customer, ?string $userId, string $cl
       'address'=>trim($customer['address']),'city'=>trim($customer['city']),
       'notes'=>trim($customer['notes'] ?? ''),'email'=>trim($customer['email'] ?? ''),
     ],
-    'subtotal'=>$subtotal,'deliveryFee'=>$delivery,'total'=>$subtotal+$delivery,
+    'subtotal'=>$subtotal,'deliveryFee'=>$delivery,'total'=>$subtotal-$discount+$delivery,
+    'couponCode'=>$code ? $code['code'] : null,'discount'=>$discount,
+    'creatorId'=>$creator ? $creator['id'] : null,'commission'=>$commission,
     'paymentMethod'=>'COD','status'=>'Pending','statusHistory'=>[['status'=>'Pending','at'=>$now]],
     'createdAt'=>$now,
   ];
@@ -813,18 +854,25 @@ function order_create(array $items, array $customer, ?string $userId, string $cl
   // only where enough is left, in the same statement that checks it, so two
   // people buying the last box at the same moment cannot both get it.
   try {
-    $order = db_tx(function () use ($order, $lineItems, $userId, $clientKey, $now) {
+    $order = db_tx(function () use ($order, $lineItems, $userId, $clientKey, $now, $code) {
+      // A limited code is spent in the same transaction, so two people cannot
+      // both use its last use.
+      if ($code) {
+        $use = db()->prepare("UPDATE discount_codes SET uses = uses + 1 WHERE id = ? AND active = 1 AND (max_uses = 0 OR uses < max_uses)");
+        $use->execute([$code['id']]);
+        if ($use->rowCount() !== 1) throw new CodeUsedUp();
+      }
       $take = db()->prepare("UPDATE products SET stock = stock - ?, sold = sold + ? WHERE id = ? AND stock >= ?");
       foreach ($lineItems as $li) {
         $take->execute([$li['qty'], $li['qty'], $li['productId'], $li['qty']]);
         if ($take->rowCount() !== 1) throw new SoldOut($li['name']);
       }
       $order['id'] = next_order_id();
-      $st = db()->prepare("INSERT INTO orders (id,user_id,items,customer,subtotal,delivery_fee,total,payment_method,status,status_history,created_at,client_key)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+      $st = db()->prepare("INSERT INTO orders (id,user_id,items,customer,subtotal,delivery_fee,total,payment_method,status,status_history,created_at,client_key,coupon_code,discount,creator_id,commission)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
       $st->execute([$order['id'],$userId,json_encode($order['items']),json_encode($order['customer']),
         $order['subtotal'],$order['deliveryFee'],$order['total'],'COD','Pending',json_encode($order['statusHistory']),$now,
-        $clientKey !== '' ? $clientKey : null]);
+        $clientKey !== '' ? $clientKey : null, $order['couponCode'], $order['discount'], $order['creatorId'], $order['commission']]);
 
       // upsert customer record
       $user = $userId ? user_by_id($userId) : null;
@@ -843,6 +891,8 @@ function order_create(array $items, array $customer, ?string $userId, string $cl
     });
   } catch (SoldOut $e) {
     return ['error' => "Sorry, {$e->getMessage()} just sold out. Please adjust your cart."];
+  } catch (CodeUsedUp $e) {
+    return ['error' => 'That discount code has just been used up. Remove it to place your order.', 'field' => 'coupon'];
   } catch (Throwable $e) {
     // Two presses of the same checkout racing each other: the second insert
     // hits the unique key, and the first one's order is the answer.
@@ -893,7 +943,9 @@ function notify_order(array $o): void {
   $text = "New Fudgio order {$o['id']}\n\n"
     . "Name: {$c['name']}\nPhone: {$c['phone']}\n" . (!empty($c['email']) ? "Email: {$c['email']}\n" : '')
     . "City: {$c['city']}\nAddress: {$c['address']}\n" . (!empty($c['notes']) ? "Notes: {$c['notes']}\n" : '')
-    . "\nItems:\n$lines\nSubtotal: " . $money($o['subtotal']) . "\nDelivery: $delivery"
+    . "\nItems:\n$lines\nSubtotal: " . $money($o['subtotal'])
+    . (!empty($o['discount']) ? "\nDiscount ({$o['couponCode']}): -" . $money($o['discount']) : '')
+    . "\nDelivery: $delivery"
     . "\nTOTAL: " . $money($o['total']) . " (Cash on Delivery)\n\nOpen the admin to confirm it: $admin\n";
 
   $html = '<div style="font-family:Arial,sans-serif;max-width:520px;color:#111">'
@@ -903,6 +955,7 @@ function notify_order(array $o): void {
     . (!empty($c['email']) ? '<br>' . $h($c['email']) : '') . '<br>' . $h($c['address']) . ', ' . $h($c['city'])
     . (!empty($c['notes']) ? '<br><i>Note: ' . $h($c['notes']) . '</i>' : '') . '</p>'
     . '<table style="width:100%;border-collapse:collapse;border-top:1px solid #ddd">' . $rows
+    . (!empty($o['discount']) ? '<tr><td style="padding:6px 0">Discount (' . $h($o['couponCode']) . ')</td><td style="padding:6px 0;text-align:right">-' . $h($money($o['discount'])) . '</td></tr>' : '')
     . '<tr><td style="padding:6px 0;border-top:1px solid #ddd">Delivery</td><td style="padding:6px 0;border-top:1px solid #ddd;text-align:right">' . $h($delivery) . '</td></tr>'
     . '<tr><td style="padding:8px 0;font-weight:bold">Total</td><td style="padding:8px 0;text-align:right;font-weight:bold">' . $h($money($o['total'])) . '</td></tr></table>'
     . '<p style="margin:18px 0 0"><a href="' . $h($admin) . '" style="background:#ff6a13;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:bold">Open the admin</a></p></div>';
@@ -932,6 +985,9 @@ function order_update_status(string $id, string $status): array {
       $p = product_get($li['productId'], true);
       if ($p) product_restock($p['id'], (int)$li['qty']);
     }
+    code_use_adjust($o['couponCode'], -1);   // a cancelled order gives its code use back
+  } elseif ($o['status'] === 'Cancelled' && $status !== 'Cancelled') {
+    code_use_adjust($o['couponCode'], 1);
   }
   $hist = $o['statusHistory']; $hist[] = ['status'=>$status,'at'=>now_ms()];
   db()->prepare("UPDATE orders SET status=?, status_history=? WHERE id=?")->execute([$status, json_encode($hist), $id]);
@@ -976,6 +1032,7 @@ function order_delete(string $id): bool {
       $p = product_get($li['productId'], true);
       if ($p) product_restock($p['id'], (int)$li['qty']);
     }
+    code_use_adjust($o['couponCode'], -1);
   }
   db()->prepare("DELETE FROM orders WHERE id=?")->execute([$id]);
   resp_cache_clear();
@@ -1035,6 +1092,7 @@ function admin_perms(): array {
     'orders_delete' => 'Delete orders',
     'products'      => 'Products & stock',
     'customers'     => 'Customers',
+    'marketing'     => 'Discount codes & creators',
     'settings'      => 'Store settings — delivery fee, open/closed, slogan',
   ];
 }
@@ -1182,12 +1240,12 @@ function admin_from_token(string $token): ?array {
 
 function orders_csv(): string {
   $rows = orders_all();
-  $out = "Order,Date,Name,Phone,Email,City,Address,Items,Total,Payment,Status\n";
+  $out = "Order,Date,Name,Phone,Email,City,Address,Items,Discount code,Discount,Total,Payment,Status\n";
   foreach ($rows as $o) {
     $items = implode('; ', array_map(fn($li)=>"{$li['qty']}x {$li['name']}".($li['size']?" ({$li['size']})":''), $o['items']));
     $c = $o['customer'];
     $cells = [$o['id'], date('Y-m-d H:i', (int)($o['createdAt']/1000)), $c['name']??'', $c['phone']??'', $c['email']??'',
-      $c['city']??'', $c['address']??'', $items, $o['total'], $o['paymentMethod'], $o['status']];
+      $c['city']??'', $c['address']??'', $items, $o['couponCode'] ?? '', $o['discount'], $o['total'], $o['paymentMethod'], $o['status']];
     $out .= implode(',', array_map(fn($x)=>'"'.str_replace('"','""',(string)$x).'"', $cells)) . "\n";
   }
   return $out;
@@ -1597,6 +1655,8 @@ function device_type(string $ua): string {
 }
 /** Where a visit came from, in words the owner recognises. */
 function traffic_source(string $ref, string $utm): string {
+  // Arrived through a creator's link (?ref=CODE).
+  if (preg_match('/^creator[: ]([a-z0-9_-]{2,30})$/i', trim($utm), $m)) return 'Creator ' . strtoupper($m[1]);
   $utm = strtolower(trim($utm));
   if ($utm !== '') {
     $utm = substr(preg_replace('/[^a-z0-9._ -]/', '', $utm), 0, 40);

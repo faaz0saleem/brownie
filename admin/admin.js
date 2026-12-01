@@ -209,13 +209,17 @@ function showView(view) {
   if (view === 'team') loadTeam();
   if (view === 'insights') loadInsights();
   if (view === 'orders') ORDER_ALERTS.acknowledge();
+  if (view === 'codes' && typeof loadCodes === 'function') loadCodes();
+  if (view === 'creators' && typeof loadCreators === 'function') loadCreators();
 }
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => showView(btn.dataset.view));
 });
 
 async function refreshAll() {
-  await Promise.all([loadDashboard(), loadOrders(), loadInventory(), loadCustomers()]);
+  const open = document.querySelector('.view.active')?.id || '';
+  const extra = open === 'view-codes' ? [loadCodes()] : open === 'view-creators' ? [loadCreators()] : [];
+  await Promise.all([loadDashboard(), loadOrders(), loadInventory(), loadCustomers(), ...extra]);
 }
 
 // ---------- Dashboard ----------
@@ -349,7 +353,7 @@ function renderOrders() {
       <td><b>${esc(o.customer.name)}</b><br/><span class="muted">${esc(o.customer.phone)}</span>${o.customer.email ? `<br/><span class="muted" style="font-size:.76rem">${esc(o.customer.email)}</span>` : ''}</td>
       <td>${esc(o.customer.city)}<br/><span class="muted" style="font-size:.8rem">${esc(o.customer.address)}</span></td>
       <td class="order-items">${o.items.map((i) => `<span class="oi">${esc(i.emoji)} ${i.qty}× ${esc(i.name)}${i.size ? ` <span class="muted">(${esc(i.size)})</span>` : ''}</span>`).join('<br/>')}</td>
-      <td class="mono"><b>${RS(o.total)}</b></td>
+      <td class="mono"><b>${RS(o.total)}</b>${o.discount || o.couponCode ? `<br/><span class="muted" style="font-size:.76rem" title="Discount code">🏷️ ${esc(o.couponCode || '')}${o.discount ? ' −' + RS(o.discount) : ''}</span>` : ''}${o.creatorId ? `<br/><span class="muted" style="font-size:.76rem" title="Commission to the creator">🤝 ${RS(o.commission)} to creator</span>` : ''}</td>
       <td><span class="pill-cod">💵 COD</span></td>
       <td class="muted" style="white-space:nowrap">${fmtDate(o.createdAt)}</td>
       <td>
@@ -390,7 +394,10 @@ function orderDetail(id) {
     <span class="badge ${STATUS_CLASS[o.status]}">${o.status}</span>
     <p style="margin:12px 0"><b>${esc(o.customer.name)}</b> · ${esc(o.customer.phone)}${o.customer.email ? ' · ' + esc(o.customer.email) : ''}<br>📍 ${esc(o.customer.address)}, ${esc(o.customer.city)}${o.customer.notes ? '<br><i>Note: ' + esc(o.customer.notes) + '</i>' : ''}</p>
     <table style="width:100%;border-collapse:collapse">${o.items.map((i) => `<tr><td style="padding:6px 0">${esc(i.emoji)} ${i.qty}× ${esc(i.name)}${i.size ? ' (' + esc(i.size) + ')' : ''}</td><td style="text-align:right">${RS(i.lineTotal)}</td></tr>`).join('')}
+      ${o.discount ? `<tr><td style="padding:6px 0">🏷️ Discount (${esc(o.couponCode || '')})</td><td style="text-align:right">−${RS(o.discount)}</td></tr>` : ''}
+      <tr><td style="padding:6px 0">Delivery${o.couponCode && !o.discount && !o.deliveryFee ? ' (free with ' + esc(o.couponCode) + ')' : ''}</td><td style="text-align:right">${o.deliveryFee ? RS(o.deliveryFee) : 'FREE'}</td></tr>
       <tr><td style="padding:8px 0;border-top:1px solid var(--line);font-weight:800">Total</td><td style="text-align:right;border-top:1px solid var(--line);font-weight:800">${RS(o.total)} (COD)</td></tr></table>
+    ${o.creatorId ? `<p class="muted" style="margin-top:10px;font-size:.85rem">🤝 Creator code — ${RS(o.commission)} commission, counted once this order is delivered.</p>` : ''}
     <h4 style="margin:16px 0 8px">Status timeline</h4><div style="display:flex;gap:16px;flex-wrap:wrap">${tl}</div>`);
 }
 // Downloaded with the token in a header, never in the URL, where it would end
@@ -556,12 +563,13 @@ loadAccounts();
 if (TOKEN) showApp();
 
 // ---------- Generic modal ----------
-function showModal(html) {
+function showModal(html, wide) {
   let m = document.getElementById('adminModal');
   if (!m) { m = document.createElement('div'); m.id = 'adminModal'; m.className = 'admin-modal';
     m.innerHTML = '<div class="am-inner"></div>'; m.onclick = (e) => { if (e.target === m) closeModal(); };
     document.body.appendChild(m); }
   m.querySelector('.am-inner').innerHTML = '<button class="am-close" onclick="closeModal()">×</button>' + html;
+  m.querySelector('.am-inner').classList.toggle('wide', !!wide);
   m.classList.add('open');
 }
 function closeModal() { const m = document.getElementById('adminModal'); if (m) m.classList.remove('open'); }

@@ -11,7 +11,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fraunces:opsz,wght@9..144,700;9..144,900&display=swap"/></noscript>
-  <link rel="stylesheet" href="/admin.css?v=insights-1" />
+  <link rel="stylesheet" href="/admin.css?v=creators-1" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 </head>
 <body>
@@ -45,6 +45,8 @@
         <button class="nav-item" data-view="orders" data-perm="orders"><span class="ico">🧾</span> Orders</button>
         <button class="nav-item" data-view="inventory" data-perm="products"><span class="ico">📦</span> Products &amp; Stock</button>
         <button class="nav-item" data-view="customers" data-perm="customers"><span class="ico">👥</span> Customers</button>
+        <button class="nav-item" data-view="codes" data-perm="marketing"><span class="ico">🏷️</span> Discount codes</button>
+        <button class="nav-item" data-view="creators" data-perm="marketing"><span class="ico">🤝</span> Creators</button>
         <button class="nav-item" data-view="settings" data-perm="settings"><span class="ico">⚙️</span> Settings</button>
         <button class="nav-item" data-view="team" data-perm="owner"><span class="ico">🔑</span> Admin users</button>
       </nav>
@@ -156,6 +158,16 @@
           </div>
         </div>
       </section>
+      <!-- DISCOUNT CODES -->
+      <section class="view" id="view-codes">
+        <div id="codesBody"></div>
+      </section>
+
+      <!-- CREATORS (referral program) -->
+      <section class="view" id="view-creators">
+        <div id="creatorsBody"></div>
+      </section>
+
       <!-- SETTINGS -->
       <section class="view" id="view-settings">
         <div id="settingsBody"></div>
@@ -176,6 +188,7 @@
   <div class="toast" id="toast"></div>
   <script src="/recaptcha-config.js"></script>
   <script src="/order-alerts.js?v=2"></script>
-  <script src="/admin.js?v=insights-1"></script>
+  <script src="/admin.js?v=creators-1"></script>
+  <script src="/marketing.js?v=creators-1"></script>
 </body>
 </html>

@@ -129,6 +129,13 @@ function pages(): array {
       'index' => true,
       'priority' => '0.6',
     ],
+    'creators.html' => [
+      'url'   => '/creators',
+      'title' => 'Fudgio Creators — Earn With Your Own Brownie Code | Fudgio',
+      'desc'  => 'Join Fudgio Creators: get your own discount code for your audience in Lahore and earn a commission on every brownie order placed with it. Free to join.',
+      'index' => true,
+      'priority' => '0.5',
+    ],
     // Utility pages: useful to customers, not search results.
     'cart.html'     => ['url' => '/cart',     'title' => 'Your Cart | Fudgio',            'desc' => 'Review the brownies in your Fudgio cart before checking out.',                       'index' => false],
     'checkout.html' => ['url' => '/checkout', 'title' => 'Checkout | Fudgio',             'desc' => 'Enter your delivery details and place your Fudgio order. Cash on Delivery.',        'index' => false],
@@ -219,6 +226,7 @@ function schema_for(string $file): array {
   if ($file === 'faq.html') return [faq_schema(), breadcrumbs([['Home', '/'], ['FAQ', '/faq']])];
   if ($file === 'about.html')   return [breadcrumbs([['Home', '/'], ['About', '/about']])];
   if ($file === 'contact.html') return [breadcrumbs([['Home', '/'], ['Contact', '/contact']])];
+  if ($file === 'creators.html') return [breadcrumbs([['Home', '/'], ['Creators', '/creators']])];
   return [];
 }
 

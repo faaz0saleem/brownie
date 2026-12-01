@@ -37,7 +37,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap"/></noscript>
-<link rel="stylesheet" href="/assets/store.css?v=1ba7bbd8"/>
+<link rel="stylesheet" href="/assets/store.css?v=85ff67c4"/>
 </head>
 <body>
 <header class="site-header"><div class="wrap nav">
@@ -86,6 +86,7 @@
       <a id="mail" href="#">Email us</a>
       <a href="/bulk-orders">Bulk &amp; party orders</a>
       <a href="/contact">Contact us</a>
+      <a href="/creators">Creators &amp; affiliates</a>
       <p style="color:rgba(255,255,255,.55);font-size:.86rem;margin-top:10px">🚚 Delivering across Lahore<br>💵 Cash on Delivery only</p>
     </div>
   </div>
@@ -96,7 +97,7 @@
 </div></footer>
 <div class="toast" id="toast"></div>
 
-<script src="/assets/store.js?v=1ba7bbd8"></script>
+<script src="/assets/store.js?v=85ff67c4"></script>
 <script>
 document.getElementById('yr').textContent=new Date().getFullYear();
 var STEPS=['Pending','Confirmed','Baking','Out for Delivery','Delivered'];
@@ -117,6 +118,8 @@ function track(){
     var items=o.items.map(function(i){return '<div class="srow"><span>'+i.emoji+' '+i.qty+'× '+i.name+(i.size?' ('+i.size+')':'')+'</span><span>'+money(i.lineTotal)+'</span></div>';}).join('');
     res.innerHTML='<div class="panel"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px"><h3 style="margin:0">'+o.id+'</h3>'+badge(o.status)+'</div>'
       +items
+      +(o.discount>0?'<div class="srow disc"><span>Discount ('+escHTML(o.couponCode||'')+')</span><span>−'+money(o.discount)+'</span></div>':'')
+      +'<div class="srow"><span>Delivery</span><span>'+(o.deliveryFee?money(o.deliveryFee):'FREE')+'</span></div>'
       +'<div class="srow tot"><span>Total</span><span>'+money(o.total)+' (COD)</span></div>'
       +'<div style="color:var(--cream-dim);font-size:.85rem;margin-top:10px">Delivering to '+o.customer.city+'</div>'
       +timeline+'</div>';

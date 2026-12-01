@@ -86,8 +86,82 @@ function saveCart(c){ localStorage.setItem('fudgio_cart', JSON.stringify(c)); up
 function cartQty(){ return getCart().reduce(function(s,i){return s+i.qty;},0); }
 function updateCount(){ var el=document.getElementById('cartCount'); if(el) el.textContent=cartQty(); }
 function cartSubtotal(){ return getCart().reduce(function(s,i){return s+i.price*i.qty;},0); }
-function cartDelivery(){ return cartSubtotal()>=FUDGIO.freeOver?0:FUDGIO.deliveryFee; }
-function cartTotal(){ return cartSubtotal()+cartDelivery(); }
+function cartDelivery(){
+  var c=getCoupon(), sub=cartSubtotal();
+  if(c && c.kind==='freeship' && couponApplies(c, sub)) return 0;
+  return sub>=FUDGIO.freeOver?0:FUDGIO.deliveryFee;
+}
+function cartTotal(){ return cartSubtotal()-cartDiscount()+cartDelivery(); }
+
+/* ---- Discount codes -------------------------------------------------------
+   The code a shopper typed (or that came with a creator's ?ref= link) is kept
+   in this browser with what it does, so the cart can show the saving straight
+   away. The server checks it again, against the real basket, when the order
+   is placed — this is only the preview. */
+function getCoupon(){ try{ var c=JSON.parse(localStorage.getItem('fud_coupon')||'null'); return c && c.code ? c : null; }catch(e){ return null; } }
+function setCoupon(c){ try{ if(c) localStorage.setItem('fud_coupon', JSON.stringify(c)); else localStorage.removeItem('fud_coupon'); }catch(e){} }
+function couponApplies(c, sub){ return !!c && sub >= (c.minSubtotal||0); }
+function cartDiscount(){
+  var c=getCoupon(), sub=cartSubtotal();
+  if(!couponApplies(c, sub)) return 0;
+  if(c.kind==='percent') return Math.min(sub, Math.round(sub*c.value/100));
+  if(c.kind==='fixed') return Math.min(sub, c.value);
+  return 0;
+}
+function couponPost(url, data, cb){
+  var x=new XMLHttpRequest(); x.open('POST', url, true); x.setRequestHeader('Content-Type','application/json'); x.timeout=12000;
+  x.onload=function(){ var d=null; try{ d=JSON.parse(x.responseText); }catch(e){} cb(x.status, d||{}); };
+  x.onerror=x.ontimeout=function(){ cb(0, {}); };
+  x.send(JSON.stringify(data));
+}
+/** Asks the server about a code; on success it becomes the applied code. cb(errorMessage|null, info) */
+function checkCoupon(code, cb){
+  code=String(code||'').trim();
+  if(!code){ cb('Enter a discount code.'); return; }
+  couponPost('/api/coupon/check', { code: code, subtotal: cartSubtotal() }, function(status, d){
+    if(status===200 && d.code){ setCoupon({ code:d.code, kind:d.kind, value:d.value, minSubtotal:d.minSubtotal||0, label:d.label, creator:d.creator||'' }); cb(null, d); }
+    else if(status===0) cb('Could not check the code — please check your connection.');
+    else { cb(d.error || 'That discount code is not valid.'); }
+  });
+}
+/** Re-reads the applied code (its value may have changed, or it may have ended). cb(removedMessage|null) */
+function refreshCoupon(cb){
+  var c=getCoupon(); if(!c){ cb && cb(null); return; }
+  couponPost('/api/coupon/check', { code: c.code, subtotal: cartSubtotal() }, function(status, d){
+    if(status===200 && d.code){ setCoupon({ code:d.code, kind:d.kind, value:d.value, minSubtotal:d.minSubtotal||0, label:d.label, creator:d.creator||c.creator||'' }); cb && cb(null); }
+    else if(status>=400 && status<500 && status!==429){ setCoupon(null); cb && cb((d.error||'That code no longer works') + ' It has been removed.'); }
+    else cb && cb(null);   // offline or busy: keep it, the order will check it
+  });
+}
+function escHTML(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(ch){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]; }); }
+/** The discount box for the cart and checkout. The page sets window.couponRerender to repaint. */
+function couponBoxHTML(msg){
+  var c=getCoupon(), sub=cartSubtotal();
+  if(c){
+    var short = couponApplies(c, sub) ? '' : '<div class="coupon-note">Add '+money(c.minSubtotal-sub)+' more to use this code (it needs '+money(c.minSubtotal)+').</div>';
+    return '<div class="coupon-box on"><div class="coupon-applied"><span class="coupon-tag">🏷️ '+escHTML(c.code)+'</span>'
+      +'<span class="coupon-what">'+escHTML(c.label||'')+(c.creator?' · via '+escHTML(c.creator):'')+'</span>'
+      +'<button type="button" class="coupon-rm" onclick="removeCoupon()">Remove</button></div>'+short
+      +(msg?'<div class="coupon-msg">'+escHTML(msg)+'</div>':'')+'</div>';
+  }
+  return '<div class="coupon-box"><form class="coupon-form" onsubmit="applyCouponForm(this);return false">'
+    +'<input name="code" placeholder="Discount code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="30" aria-label="Discount code"/>'
+    +'<button type="submit" class="btn btn-ghost">Apply</button></form>'
+    +(msg?'<div class="coupon-msg err">'+escHTML(msg)+'</div>':'')+'</div>';
+}
+function applyCouponForm(f){
+  var b=f.querySelector('button'); b.disabled=true; b.textContent='…';
+  checkCoupon(f.code.value, function(err, d){
+    if(window.couponRerender) window.couponRerender(err || (d && d.note) || '');
+    if(!err) toast('🎉 '+d.code+' applied — '+d.label);
+  });
+}
+function removeCoupon(){ setCoupon(null); if(window.couponRerender) window.couponRerender(''); }
+/** A summary line for the saving, or '' when there is none. */
+function discountRowHTML(){
+  var c=getCoupon(), d=cartDiscount();
+  return d>0 ? '<div class="srow disc"><span>Discount ('+escHTML(c.code)+')</span><span>−'+money(d)+'</span></div>' : '';
+}
 function addToCart(product, sizeLabel, price, qty){
   var cart=getCart(), key=product.id+'::'+(sizeLabel||'');
   var ex=cart.filter(function(i){return i.key===key;})[0];
@@ -96,7 +170,7 @@ function addToCart(product, sizeLabel, price, qty){
   saveCart(cart); toast(qty+' × '+product.name+' added 🎉');
 }
 var _tt;
-function toast(m){ var t=document.getElementById('toast'); if(!t)return; t.textContent=m; t.classList.add('show'); clearTimeout(_tt); _tt=setTimeout(function(){t.classList.remove('show');},2000); }
+function toast(m, ms){ var t=document.getElementById('toast'); if(!t)return; t.textContent=m; t.classList.add('show'); clearTimeout(_tt); _tt=setTimeout(function(){t.classList.remove('show');},ms||2000); }
 
 /* mobile hamburger + active nav (runs on every page) */
 (function(){
@@ -162,8 +236,27 @@ function sendStat(url, data){
 }
 var _cartTimer = null;
 function cartChanged(){ clearTimeout(_cartTimer); _cartTimer = setTimeout(function(){ sendStat('/api/ping', { cart: cartSnapshot() }); }, 800); }
+/* A creator's link (fudgio.com/?ref=CODE, or ?code=CODE on any page) applies
+   their code for the visitor, counts the click for the creator, and then tidies
+   the address bar so the code is not shared on by accident. */
+var FUD_REF = '';
+(function(){
+  var q; try{ q = new URLSearchParams(location.search); }catch(e){ return; }
+  var code = (q.get('ref') || q.get('code') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 30);
+  if(!code) return;
+  FUD_REF = code.toUpperCase();
+  try{ q.delete('ref'); q.delete('code'); history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '') + location.hash); }catch(e){}
+  couponPost('/api/ref', { code: code }, function(status, d){
+    if(status !== 200 || !d.code) return;
+    setCoupon({ code:d.code, kind:d.kind, value:d.value, minSubtotal:d.minSubtotal||0, label:d.label, creator:d.creator||'' });
+    var show = function(){ toast('🎉 Code '+d.code+' applied — '+d.label+(d.creator?' from '+d.creator:'')+'. It is waiting in your cart.', 6000); };
+    if(document.readyState !== 'loading') show(); else document.addEventListener('DOMContentLoaded', show);
+    if(window.couponRerender) window.couponRerender('');
+  });
+})();
 (function(){
   var utm = ''; try{ utm = new URLSearchParams(location.search).get('utm_source') || ''; }catch(e){}
+  if(FUD_REF && !utm) utm = 'creator:' + FUD_REF;
   sendStat('/api/visit', { ref: document.referrer || '', utm: utm, cart: cartSnapshot() });
   setInterval(function(){ if(document.visibilityState === 'visible') sendStat('/api/ping'); }, 30000);
   // Leaving or hiding the tab records the last moment the visitor was here.

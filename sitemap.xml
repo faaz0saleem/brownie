@@ -46,6 +46,11 @@
     <priority>0.6</priority>
   </url>
   <url>
+    <loc>https://fudgio.com/creators</loc>
+    <lastmod>2026-12-01</lastmod>
+    <priority>0.5</priority>
+  </url>
+  <url>
     <loc>https://fudgio.com/brownies/classic-chocolate</loc>
     <lastmod>2026-12-01</lastmod>
     <priority>0.8</priority>
