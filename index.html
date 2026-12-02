@@ -39,7 +39,7 @@
      after this tag, so a slow font CDN would leave customers on an empty menu. -->
 <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" onload="this.onload=null;this.rel='stylesheet'"/>
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap"/></noscript>
-<link rel="stylesheet" href="/assets/store.css?v=6adc9126"/>
+<link rel="stylesheet" href="/assets/store.css?v=78a2546f"/>
 </head>
 <body>
 <header class="site-header"><div class="wrap nav">
@@ -55,10 +55,14 @@
       <span class="display">Life is short.<br/><span class="grad">Eat the brownie.</span></span>
     </h1>
     <p class="hero2-lead">Small-batch brownies made from our secret recipe with real butter and dark chocolate &mdash; baked after you order, brought to your door anywhere in Lahore, and paid for in cash when they arrive.</p>
-    <div class="hero2-cta"><a href="/menu" class="btn btn-primary btn-lg">Order now</a><a href="#menu" class="link-more">See the flavours <span aria-hidden="true">&rsaquo;</span></a></div>
+    <div class="hero2-cta">
+      <a href="/brownies/classic-chocolate?size=6" id="heroOfferLink" class="btn btn-primary btn-lg">Shop the Classic box of 6</a>
+      <a href="#menu" class="link-more">See all flavours <span aria-hidden="true">&rsaquo;</span></a>
+      <p id="heroOfferQuote" class="hero2-offer">Rs 900 + Rs 150 Lahore delivery. Pay cash at your door.</p>
+    </div>
     <ul class="hero2-facts">
       <li><b><span data-count="3">3</span></b><span>signature flavours</span></li>
-      <li><b>Rs <span data-count="190">190</span></b><span>to try a single</span></li>
+      <li><b>Fresh</b><span>baked to order</span></li>
       <li><b>Free</b><span>delivery over <span data-free-over>Rs 2,500</span></span></li>
     </ul>
   </div>
@@ -97,7 +101,7 @@
   <div class="bento">
     <div class="tile tile-xl tile-dark"><span class="tile-kicker">Freshness</span><h3>Zero days on a shelf.</h3><p>We bake in small batches once your order comes in. Nothing is made ahead and left to dry out.</p><div class="tile-big"><span data-count="0">0</span><small>days old when baked for you</small></div></div>
     <div class="tile tile-grad"><span class="tile-kicker">Payment</span><h3>Cash on Delivery.</h3><p>No card and nothing in advance. Pay only when the box is in your hands.</p></div>
-    <div class="tile"><span class="tile-kicker">Delivery</span><h3>Free over <span data-free-over>Rs 2,500</span>.</h3><p>Anywhere in Lahore, and the same evening on orders placed before 2pm.</p></div>
+    <div class="tile"><span class="tile-kicker">Delivery</span><h3>Free over <span data-free-over>Rs 2,500</span>.</h3><p>Across Lahore. Orders placed before 2pm usually arrive the same evening.</p></div>
     <div class="tile"><span class="tile-kicker">Ingredients</span><h3>Real butter. Dark chocolate.</h3><p>Premium ingredients in every batch. Never margarine, never a shortcut.</p></div>
     <div class="tile"><span class="tile-kicker">Allergens</span><h3>Labelled plainly.</h3><p>Nutty Delight contains walnuts and hazelnuts &mdash; and says so on every page.</p></div>
   </div>
@@ -197,7 +201,7 @@
 </div></footer>
 <div class="toast" id="toast"></div>
 
-<script src="/assets/store.js?v=6adc9126"></script>
+<script src="/assets/store.js?v=78a2546f"></script>
 <script>
 document.getElementById('yr').textContent=new Date().getFullYear();
 document.getElementById('mail').href='mailto:'+FUDGIO.email;
@@ -209,6 +213,7 @@ updateCount();
 // The free-delivery threshold is an admin setting; show the live figure.
 if (typeof onStoreSettings === 'function') onStoreSettings(function(){
   document.querySelectorAll('[data-free-over]').forEach(function(el){ el.textContent = money(FUDGIO.freeOver); });
+  if (typeof renderHeroOffer === 'function') renderHeroOffer();
 });
 </script>
 </body>

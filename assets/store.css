@@ -981,6 +981,8 @@ h1,h2,h3,h4{font-weight:800;letter-spacing:-.035em;line-height:1.04}
 .hero2-title .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
 .hero2-lead{font-size:clamp(1.08rem,1.7vw,1.32rem);color:var(--ink-60);max-width:700px;margin:0 auto 34px;line-height:1.5;animation:fu-rise 1s var(--ease) both .18s}
 .hero2-cta{display:flex;justify-content:center;align-items:center;gap:26px;flex-wrap:wrap;animation:fu-rise 1s var(--ease) both .26s}
+.hero2-offer{flex-basis:100%;margin:-12px 0 0;font-size:.9rem;color:var(--ink-60)}
+.hero2-offer[hidden]{display:none}
 .hero2-facts{list-style:none;display:flex;justify-content:center;gap:clamp(18px,5vw,64px);margin:52px 0 0;padding:0;flex-wrap:wrap;animation:fu-rise 1s var(--ease) both .34s}
 .hero2-facts li{display:flex;flex-direction:column;align-items:center;gap:4px}
 .hero2-facts b{font-size:clamp(1.6rem,3.4vw,2.3rem);font-weight:800;letter-spacing:-.04em;line-height:1}
@@ -994,6 +996,8 @@ h1,h2,h3,h4{font-weight:800;letter-spacing:-.035em;line-height:1.04}
 .hero2-stage .chip{animation:fu-bob 6s ease-in-out infinite}
 @media (max-width:700px){
   .hero2{padding-top:56px}
+  .hero2-cta{gap:14px 22px}
+  .hero2-offer{margin:-2px 0 0}
   .hero2-stage{aspect-ratio:4/3;border-radius:var(--r-lg)}
 }
 

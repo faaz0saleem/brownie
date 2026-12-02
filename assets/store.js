@@ -393,12 +393,37 @@ function productCardHTML(p){
     +'<span class="card-btn">'+(out?'See details →':'Choose →')+'</span></div></div></a>';
 }
 
+/* A campaign link can preselect a pack by piece count without altering
+   inventory, pricing or cart behaviour. Unrecognised sizes are ignored. */
+function getSizeByPieces(sizes, pieces){
+  if(!/^[1-9][0-9]*$/.test(String(pieces))) return null;
+  for(var i=0;i<sizes.length;i++){
+    if(Number(sizes[i].pieces)===Number(pieces)) return sizes[i];
+  }
+  return null;
+}
+
+function renderHeroOffer(){
+  var link=document.getElementById('heroOfferLink'), quote=document.getElementById('heroOfferQuote');
+  if(!link || !quote) return;
+  var p=getProduct('chocolate');
+  var size=p && getSizeByPieces(p.sizes || [], 6);
+  var eligible=STORE_OPEN && p && inStock(p) && size && Number.isFinite(Number(size.price)) && Number(size.price)>0;
+  link.href=eligible ? p.path+'?size=6' : '/menu';
+  link.textContent=eligible ? 'Shop the Classic box of 6' : 'Browse the menu';
+  quote.hidden=!eligible;
+  if(eligible){
+    var delivery=Number(size.price)>=FUDGIO.freeOver ? 0 : FUDGIO.deliveryFee;
+    quote.textContent=money(size.price)+(delivery ? ' + '+money(delivery)+' Lahore delivery.' : ' with free Lahore delivery.')+' Pay cash at your door.';
+  }
+}
+
 /* Render the grid now, then re-render once real stock arrives. Each paint
    replaces every card node, so the reveal observer has to be pointed at the
    new ones or they would sit at opacity:0 forever. */
 function renderGrid(id){
   var el=document.getElementById(id); if(!el) return;
-  var paint=function(){ el.innerHTML = PRODUCTS.map(productCardHTML).join(''); revealIn(el); };
+  var paint=function(){ el.innerHTML = PRODUCTS.map(productCardHTML).join(''); revealIn(el); renderHeroOffer(); };
   paint();
   loadLiveStock(paint);
 }
@@ -415,6 +440,7 @@ function renderProductDetail(slug){
   // Survives a repaint so the shopper does not lose their selection when the
   // live catalogue lands a moment after first paint.
   var state=null;
+  var requestedPieces=new URLSearchParams(location.search).get('size');
 
   /* Builds the whole page from the current catalogue entry. Called once
      immediately (so nothing is blank) and again when loadLiveStock resolves.
@@ -428,7 +454,7 @@ function renderProductDetail(slug){
 
     // Keep the chosen size across a repaint when it still exists.
     var keep=state && sizes.filter(function(s){ return s.label===state.size; })[0];
-    var base=keep || sizes[0];
+    var base=keep || getSizeByPieces(sizes,requestedPieces) || sizes[0];
     state={ size:base.label, price:Number(base.price), qty:(state?state.qty:1) };
 
     var crumb=document.getElementById('crumbName'); if(crumb) crumb.textContent=p.name;
@@ -441,13 +467,16 @@ function renderProductDetail(slug){
           : '<div class="stock-note in">✅ In stock &amp; baked fresh to order</div>');
     var nut=p.containsNuts?'<div class="nut-warning">⚠️ <div><strong>Allergy warning:</strong> This brownie contains <strong>nuts</strong>. If you have a nut allergy, please do not eat it.</div></div>':'';
 
+    var active=document.activeElement;
+    var focusChoice=active && root.contains(active) && active.hasAttribute('data-size-index');
+    var focusControl=active && root.contains(active) && active.id;
     root.innerHTML='<div class="pd"><div class="pd-art" style="background:'+p.gradient+'">'+productArtHTML(p,'pd-img')+'</div>'
       +'<div class="pd-info"><h1>'+p.name+'</h1><div class="tagline">'+p.tagline+'</div><div class="desc">'+p.desc+'</div>'
       +'<div class="pd-price" id="price">'+money(state.price)+'</div>'
       +note
       +nut
-      +'<div class="field-label">Choose your size</div><div class="choices" id="sizes">'
-      +sizes.map(function(s){return '<div class="choice'+(s.label===state.size?' active':'')+'" data-p="'+s.price+'" data-l="'+s.label+'">'+s.label+'<small>'+money(s.price)+'</small></div>';}).join('')
+      +'<div class="field-label" id="sizeLabel">Choose your size</div><div class="choices" id="sizes" role="group" aria-labelledby="sizeLabel">'
+      +sizes.map(function(s,i){var chosen=s.label===state.size;return '<button type="button" class="choice'+(chosen?' active':'')+'" aria-pressed="'+chosen+'" data-size-index="'+i+'">'+s.label+'<small>'+money(s.price)+'</small></button>';}).join('')
       +'</div><div class="field-label">Quantity</div>'
       +'<div class="stepper"><button id="qm" aria-label="Decrease quantity">−</button><span id="qv">'+state.qty+'</span><button id="qp" aria-label="Increase quantity">+</button></div>'
       +'<div class="pd-actions">'
@@ -480,9 +509,10 @@ function renderProductDetail(slug){
     var choices=root.querySelectorAll('#sizes .choice');
     Array.prototype.forEach.call(choices,function(el){
       el.onclick=function(){
-        Array.prototype.forEach.call(choices,function(e){e.classList.remove('active');});
-        el.classList.add('active');
-        state.size=el.getAttribute('data-l'); state.price=Number(el.getAttribute('data-p')); sync();
+        Array.prototype.forEach.call(choices,function(e){e.classList.remove('active');e.setAttribute('aria-pressed','false');});
+        el.classList.add('active');el.setAttribute('aria-pressed','true');
+        var chosen=sizes[Number(el.getAttribute('data-size-index'))];
+        state.size=chosen.label; state.price=Number(chosen.price); sync();
       };
     });
     document.getElementById('qm').onclick=function(){ state.qty=Math.max(1,state.qty-1); sync(); };
@@ -498,6 +528,8 @@ function renderProductDetail(slug){
     if(out){ document.getElementById('add').innerHTML='Out of stock'; document.getElementById('buy').innerHTML='Out of stock'; }
 
     sync();
+    var restore=focusChoice ? root.querySelector('#sizes [aria-pressed="true"]') : focusControl ? document.getElementById(focusControl) : null;
+    if(restore && !restore.disabled) restore.focus({preventScroll:true});
     revealIn(root);
   }
 
